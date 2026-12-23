@@ -1,0 +1,156 @@
+import type { ControlEvent, TransportClient, VideoPacket } from './types';
+import { websocketUrl } from '../config/runtime';
+
+const HEADER_SIZE = 20;
+const MAGIC = [0x52, 0x43, 0x56, 0x31]; // "RCV1"
+const VERSION = 1;
+const CODEC_H264 = 1;
+const FLAG_KEY_FRAME = 0x01;
+const CONNECT_TIMEOUT_MS = 10_000;
+const MAX_RECONNECT_DELAY_MS = 15_000;
+
+function parseVideoMessage(buffer: ArrayBuffer): VideoPacket {
+  if (buffer.byteLength < HEADER_SIZE) {
+    throw new Error('Invalid video packet: header is truncated');
+  }
+
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < MAGIC.length; i += 1) {
+    if (bytes[i] !== MAGIC[i]) throw new Error('Invalid video packet: bad magic');
+  }
+
+  const view = new DataView(buffer);
+  if (view.getUint8(4) !== VERSION) {
+    throw new Error(`Unsupported video packet version: ${view.getUint8(4)}`);
+  }
+  if (view.getUint8(5) !== CODEC_H264) {
+    throw new Error(`Unsupported video codec: ${view.getUint8(5)}`);
+  }
+
+  const flags = view.getUint8(6);
+  const pts = Number(view.getBigUint64(8, false));
+  const payloadLength = view.getUint32(16, false);
+  if (payloadLength === 0 || payloadLength !== buffer.byteLength - HEADER_SIZE) {
+    throw new Error('Invalid video packet: payload length mismatch');
+  }
+
+  return {
+    data: bytes.slice(HEADER_SIZE),
+    pts,
+    keyFrame: (flags & FLAG_KEY_FRAME) !== 0,
+    codec: 'h264',
+  };
+}
+
+export class WebSocketClient implements TransportClient {
+  private socket?: WebSocket;
+  private callback?: (packet: VideoPacket) => void;
+  private statusCallback?: (message: string) => void;
+  private closedByClient = false;
+  private reconnectTimer?: number;
+  private reconnectDelay = 1_000;
+  private opening?: Promise<void>;
+
+  async connect(): Promise<void> {
+    if (this.socket?.readyState === WebSocket.OPEN) return;
+    if (this.opening) return this.opening;
+
+    this.closedByClient = false;
+    const opening = this.openSocket();
+    this.opening = opening;
+    try {
+      await opening;
+    } finally {
+      if (this.opening === opening) this.opening = undefined;
+    }
+  }
+
+  private openSocket(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const socket = new WebSocket(websocketUrl('ws'));
+      this.socket = socket;
+      socket.binaryType = 'arraybuffer';
+
+      let opened = false;
+      const timeout = window.setTimeout(() => {
+        socket.close();
+        if (!opened) reject(new Error('WebSocket connection timed out'));
+      }, CONNECT_TIMEOUT_MS);
+
+      socket.onopen = () => {
+        opened = true;
+        window.clearTimeout(timeout);
+        this.reconnectDelay = 1_000;
+        this.statusCallback?.('视频通道已连接，等待手机画面');
+        resolve();
+      };
+
+      socket.onmessage = event => {
+        if (!(event.data instanceof ArrayBuffer)) return;
+        try {
+          this.callback?.(parseVideoMessage(event.data));
+        } catch (error) {
+          console.error('[transport] invalid video packet', error);
+        }
+      };
+
+      socket.onerror = () => {
+        if (!opened) {
+          window.clearTimeout(timeout);
+          reject(new Error('WebSocket connection failed'));
+        }
+      };
+
+      socket.onclose = () => {
+        window.clearTimeout(timeout);
+        if (this.socket === socket) this.socket = undefined;
+        if (!opened) reject(new Error('WebSocket connection closed before opening'));
+        if (!this.closedByClient) {
+          this.statusCallback?.('视频通道断开，正在自动重连');
+          this.scheduleReconnect();
+        }
+      };
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closedByClient || this.reconnectTimer !== undefined) return;
+    const delay = this.reconnectDelay;
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.connect().catch(error => {
+        this.statusCallback?.(
+          error instanceof Error ? `视频通道重连失败：${error.message}` : '视频通道重连失败',
+        );
+      });
+    }, delay);
+  }
+
+  async disconnect(): Promise<void> {
+    this.closedByClient = true;
+    if (this.reconnectTimer !== undefined) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    const socket = this.socket;
+    this.socket = undefined;
+    if (socket && socket.readyState < WebSocket.CLOSING) {
+      socket.close(1000, 'client disconnect');
+    }
+  }
+
+  sendControl(event: ControlEvent): void {
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify(event));
+    }
+  }
+
+  onVideoPacket(callback: (packet: VideoPacket) => void): void {
+    this.callback = callback;
+  }
+
+  onStatus(callback: (message: string) => void): void {
+    this.statusCallback = callback;
+  }
+}
