@@ -9,7 +9,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -29,11 +28,11 @@ const deviceNameSize = 64
 const keyCodeWakeup = 224
 const videoStreamMetadataSize = 12
 
-var versionPattern = regexp.MustCompile(`(?m)^scrcpy\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)`)
+var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+(?:\.[0-9]+)?$`)
 
 type Adapter struct {
 	adb        adb.Client
-	scrcpyPath string
+	version    string
 	serverPath string
 
 	mu              sync.RWMutex
@@ -60,99 +59,27 @@ type Adapter struct {
 	running         bool
 }
 
-func New(client adb.Client, scrcpyPath, serverPath string) *Adapter {
-	if strings.TrimSpace(scrcpyPath) == "" {
-		scrcpyPath = "scrcpy"
-	}
+func New(client adb.Client, version, serverPath string) *Adapter {
 	return &Adapter{
 		adb:        client,
-		scrcpyPath: strings.TrimSpace(scrcpyPath),
+		version:    strings.TrimSpace(version),
 		serverPath: strings.TrimSpace(serverPath),
 	}
 }
 
-// resolveRuntime discovers the client executable, obtains its version, and
-// resolves the matching server artifact. It is deliberately lazy: ADB device
-// discovery and server startup do not require Scrcpy to be installed.
-func (a *Adapter) resolveRuntime(ctx context.Context) (string, string, string, error) {
-	clientPath, err := exec.LookPath(a.scrcpyPath)
+// resolveRuntime validates the explicitly configured server artifact and version.
+func (a *Adapter) resolveRuntime() (string, string, error) {
+	if !versionPattern.MatchString(a.version) {
+		return "", "", fmt.Errorf("invalid SCRCPY_VERSION %q; expected a numeric release version", a.version)
+	}
+	if a.serverPath == "" {
+		return "", "", errors.New("SCRCPY_SERVER_PATH is required")
+	}
+	serverPath, err := validateServerPath(a.serverPath)
 	if err != nil {
-		return "", "", "", fmt.Errorf("scrcpy executable %q not found in PATH; install scrcpy or set SCRCPY_PATH: %w", a.scrcpyPath, err)
+		return "", "", fmt.Errorf("SCRCPY_SERVER_PATH %q is invalid: %w", a.serverPath, err)
 	}
-
-	versionCmd := exec.CommandContext(ctx, clientPath, "--version")
-	output, err := versionCmd.CombinedOutput()
-	if err != nil {
-		return "", "", "", fmt.Errorf("get scrcpy version using %q --version: %w: %s",
-			clientPath, err, strings.TrimSpace(string(output)))
-	}
-	match := versionPattern.FindStringSubmatch(string(output))
-	if len(match) != 2 {
-		return "", "", "", fmt.Errorf("unable to parse scrcpy version from %q output: %s",
-			clientPath, strings.TrimSpace(string(output)))
-	}
-	version := match[1]
-
-	serverPath, err := ResolveServerPath(a.serverPath, clientPath)
-	if err != nil {
-		return "", "", "", err
-	}
-	if err := validateDebianServerVersion(ctx, serverPath, version); err != nil {
-		return "", "", "", err
-	}
-	return clientPath, serverPath, version, nil
-}
-
-// ResolveServerPath uses an explicit path when supplied. Otherwise it checks
-// locations relative to the resolved Scrcpy executable, followed by common
-// Linux package locations (including Ubuntu/Debian apt installations).
-func ResolveServerPath(configured, clientPath string) (string, error) {
-	if configured = strings.TrimSpace(configured); configured != "" {
-		path, err := validateServerPath(configured)
-		if err != nil {
-			return "", fmt.Errorf("SCRCPY_SERVER_PATH %q is invalid: %w", configured, err)
-		}
-		return path, nil
-	}
-
-	candidates := make([]string, 0, 8)
-	if clientPath != "" {
-		resolvedClient, err := filepath.EvalSymlinks(clientPath)
-		if err == nil {
-			clientDir := filepath.Dir(resolvedClient)
-			candidates = append(candidates,
-				filepath.Join(clientDir, "scrcpy-server"),
-				filepath.Join(clientDir, "scrcpy-server.jar"),
-				filepath.Join(clientDir, "..", "share", "scrcpy", "scrcpy-server"),
-				filepath.Join(clientDir, "..", "share", "scrcpy", "scrcpy-server.jar"),
-			)
-		}
-	}
-
-	candidates = append(candidates,
-		"/usr/share/scrcpy/scrcpy-server",
-		"/usr/local/share/scrcpy/scrcpy-server",
-		"/usr/lib/scrcpy/scrcpy-server",
-	)
-
-	seen := make(map[string]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		candidate = filepath.Clean(candidate)
-		if _, ok := seen[candidate]; ok {
-			continue
-		}
-		seen[candidate] = struct{}{}
-
-		path, err := validateServerPath(candidate)
-		if err == nil {
-			return path, nil
-		}
-	}
-
-	return "", fmt.Errorf(
-		"scrcpy-server not found; searched locations relative to %q and standard Linux locations; set SCRCPY_SERVER_PATH explicitly",
-		clientPath,
-	)
+	return serverPath, a.version, nil
 }
 
 func validateServerPath(path string) (string, error) {
@@ -173,51 +100,6 @@ func validateServerPath(path string) (string, error) {
 		return "", err
 	}
 	return abs, nil
-}
-
-// Debian packages install scrcpy and scrcpy-server together. When dpkg metadata
-// is available, compare the package's upstream version with the client version.
-// For non-dpkg/manual installations, the colocated release artifacts are
-// treated as a matched distribution; there is no portable JAR version query.
-func validateDebianServerVersion(ctx context.Context, serverPath, clientVersion string) error {
-	query := exec.CommandContext(ctx, "dpkg-query", "-S", serverPath)
-	ownerOutput, err := query.Output()
-	if err != nil {
-		return nil // Not a dpkg-managed file (or dpkg is unavailable).
-	}
-
-	owner := strings.TrimSpace(string(ownerOutput))
-	colon := strings.Index(owner, ": ")
-	if colon < 0 {
-		return nil
-	}
-	pkg := strings.TrimSpace(owner[:colon])
-	pkg = strings.TrimSuffix(pkg, ":")
-	if pkg == "" {
-		return nil
-	}
-
-	versionQuery := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Version}", pkg)
-	versionOutput, err := versionQuery.Output()
-	if err != nil {
-		return fmt.Errorf("read installed %s package version: %w", pkg, err)
-	}
-	packageVersion := normalizePackageVersion(strings.TrimSpace(string(versionOutput)))
-	if packageVersion != "" && packageVersion != clientVersion {
-		return fmt.Errorf("scrcpy client/server version mismatch: client=%s, server package=%s (%s)",
-			clientVersion, packageVersion, pkg)
-	}
-	return nil
-}
-
-func normalizePackageVersion(version string) string {
-	if i := strings.IndexByte(version, ':'); i >= 0 {
-		version = version[i+1:]
-	}
-	if i := strings.IndexAny(version, "-+"); i >= 0 {
-		version = version[:i]
-	}
-	return version
 }
 
 // SetVideoPublisher connects the Scrcpy video source to the selected network transport.
@@ -287,7 +169,7 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 		return errors.New("video publisher is not configured")
 	}
 
-	_, serverPath, version, err := a.resolveRuntime(ctx)
+	serverPath, version, err := a.resolveRuntime()
 	if err != nil {
 		return err
 	}

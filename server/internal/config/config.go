@@ -15,7 +15,7 @@ type Config struct {
 	DeviceSerial          string
 	DeviceMode            string
 	DeviceMonitorInterval time.Duration
-	ScrcpyPath            string
+	ScrcpyVersion         string
 	ScrcpyServerPath      string
 }
 
@@ -32,9 +32,13 @@ func Load() (Config, error) {
 	if adbPath == "" {
 		adbPath = "adb"
 	}
-	scrcpyPath := strings.TrimSpace(os.Getenv("SCRCPY_PATH"))
-	if scrcpyPath == "" {
-		scrcpyPath = "scrcpy"
+	scrcpyVersion := strings.TrimSpace(os.Getenv("SCRCPY_VERSION"))
+	if scrcpyVersion == "" {
+		return Config{}, fmt.Errorf("SCRCPY_VERSION is required")
+	}
+	scrcpyServerPath := strings.TrimSpace(os.Getenv("SCRCPY_SERVER_PATH"))
+	if scrcpyServerPath == "" {
+		return Config{}, fmt.Errorf("SCRCPY_SERVER_PATH is required")
 	}
 	adminToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 	if adminToken == "" {
@@ -44,5 +48,5 @@ func Load() (Config, error) {
 	interval := 2 * time.Second
 	return Config{Addr: addr, DatabasePath: dbPath, AdminToken: adminToken, ADBPath: adbPath,
 		DeviceSerial: "", DeviceMode: mode, DeviceMonitorInterval: interval,
-		ScrcpyPath: scrcpyPath, ScrcpyServerPath: strings.TrimSpace(os.Getenv("SCRCPY_SERVER_PATH"))}, nil
+		ScrcpyVersion: scrcpyVersion, ScrcpyServerPath: scrcpyServerPath}, nil
 }

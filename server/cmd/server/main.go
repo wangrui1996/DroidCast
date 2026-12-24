@@ -57,7 +57,7 @@ func main() {
 	})
 
 	adbClient := adb.New(cfg.ADBPath)
-	scrcpyAdapter = scrcpy.New(adbClient, cfg.ScrcpyPath, cfg.ScrcpyServerPath)
+	scrcpyAdapter = scrcpy.New(adbClient, cfg.ScrcpyVersion, cfg.ScrcpyServerPath)
 	scrcpyAdapter.SetVideoPublisher(t.PublishVideo)
 	scrcpyAdapter.SetAudioPublisher(t.PublishAudio)
 	devices := device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
