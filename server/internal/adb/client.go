@@ -11,12 +11,19 @@ import (
 )
 
 type Device struct {
-	Serial         string `json:"serial"`
-	State          string `json:"state"`
-	Product        string `json:"product,omitempty"`
-	Model          string `json:"model,omitempty"`
-	Device         string `json:"device,omitempty"`
-	ConnectionType string `json:"connectionType"`
+	// Serial is the stable device ID exposed to users and permission APIs.
+	Serial           string `json:"serial"`
+	IdentityVerified bool   `json:"identityVerified"`
+	ActiveSerial     string `json:"activeSerial,omitempty"`
+	USBSerial        string `json:"usbSerial,omitempty"`
+	TCPSerial        string `json:"tcpSerial,omitempty"`
+	USBState         string `json:"usbState,omitempty"`
+	TCPState         string `json:"tcpState,omitempty"`
+	State            string `json:"state"`
+	Product          string `json:"product,omitempty"`
+	Model            string `json:"model,omitempty"`
+	Device           string `json:"device,omitempty"`
+	ConnectionType   string `json:"connectionType"`
 }
 
 type Client interface {
@@ -45,9 +52,22 @@ func (c *ExecClient) run(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := c.command(ctx, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return out, fmt.Errorf("adb %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return out, fmt.Errorf("adb %s: %w: %s", strings.Join(redactSensitiveArgs(args), " "), err, strings.TrimSpace(string(out)))
 	}
 	return out, nil
+}
+
+// redactSensitiveArgs prevents credentials passed to `adb shell input text`
+// from appearing in error logs. Android PINs are numeric, but redact the
+// argument unconditionally rather than relying on its format.
+func redactSensitiveArgs(args []string) []string {
+	redacted := append([]string(nil), args...)
+	for i := 0; i+3 < len(redacted); i++ {
+		if redacted[i] == "shell" && redacted[i+1] == "input" && redacted[i+2] == "text" {
+			redacted[i+3] = "[REDACTED]"
+		}
+	}
+	return redacted
 }
 
 // StartServer ensures the ADB daemon used by this process is running.
@@ -76,9 +96,12 @@ func parseDevices(output string) []Device {
 		if len(fields) < 2 {
 			continue
 		}
-		d := Device{Serial: fields[0], State: fields[1], ConnectionType: "usb"}
+		d := Device{Serial: fields[0], ActiveSerial: fields[0], State: fields[1], ConnectionType: "usb"}
 		if strings.Contains(d.Serial, ":") {
 			d.ConnectionType = "tcp"
+			d.TCPSerial = d.Serial
+		} else {
+			d.USBSerial = d.Serial
 		}
 		for _, field := range fields[2:] {
 			kv := strings.SplitN(field, ":", 2)
@@ -104,6 +127,18 @@ func (c *ExecClient) Connect(ctx context.Context, serial string) error {
 		return errors.New("ADB serial is required")
 	}
 	_, err := c.run(ctx, "connect", serial)
+	return err
+}
+
+// TCPIP switches an already-authorized USB ADB connection to TCP mode.
+func (c *ExecClient) TCPIP(ctx context.Context, serial string, port int) error {
+	if strings.TrimSpace(serial) == "" {
+		return errors.New("ADB serial is required")
+	}
+	if port < 1 || port > 65535 {
+		return errors.New("invalid TCP ADB port")
+	}
+	_, err := c.run(ctx, "-s", serial, "tcpip", fmt.Sprint(port))
 	return err
 }
 

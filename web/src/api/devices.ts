@@ -1,0 +1,144 @@
+import { apiUrl } from '../config/runtime';
+
+export interface AndroidDevice {
+  serial: string;
+  identityVerified?: boolean;
+  state: string;
+  model?: string;
+  product?: string;
+  connectionType?: string;
+  activeSerial?: string;
+  usbSerial?: string;
+  tcpSerial?: string;
+  usbState?: string;
+  tcpState?: string;
+}
+export const VIDEO_QUALITY_OPTIONS = [
+  { value: '', label: '跟随系统推荐' },
+  { value: '480p', label: '流畅 · 480p' },
+  { value: '720p', label: '均衡 · 720p' },
+  { value: '1080p', label: '高清 · 1080p' },
+  { value: 'original', label: '原始分辨率' },
+] as const;
+export interface DeviceVideoQuality { preferredQuality: string; maxQuality: string; }
+export interface UserDeviceList {
+  devices: AndroidDevice[];
+  defaultDeviceId: string;
+}
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(apiUrl(path), { ...init, credentials: 'same-origin', cache: 'no-store' });
+  if (!response.ok) throw new Error((await response.text()) || `请求失败 (${response.status})`);
+  return response.json() as Promise<T>;
+}
+export function listMyDevices(): Promise<UserDeviceList> { return request<UserDeviceList>('devices'); }
+export function setDefaultDevice(deviceId: string): Promise<{ defaultDeviceId: string }> {
+  return request('me/default-device', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId }) });
+}
+export interface AdminUser {
+  id: number;
+  email: string;
+  username: string;
+  active: boolean;
+  defaultDeviceId?: string;
+  devices: string[];
+}
+export function listAdminDevices(): Promise<AndroidDevice[]> { return request<AndroidDevice[]>('admin/devices'); }
+export function listUsers(): Promise<AdminUser[]> { return request<AdminUser[]>('admin/users'); }
+export function createUser(email: string, username: string, password: string): Promise<AdminUser> {
+  return request<AdminUser>('admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, username, password }) });
+}
+export function setUserDevices(userId: number, devices: string[]): Promise<{ success: boolean }> {
+  return request(`admin/users/${userId}/devices`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ devices }) });
+}
+
+
+
+
+export interface WirelessConnection {
+  usbSerial: string;
+  ipAddress: string;
+  port: number;
+  tcpSerial: string;
+}
+export function scanAdminDevices(): Promise<AndroidDevice[]> {
+  return request<AndroidDevice[]>('admin/devices/scan', { method: 'POST' });
+}
+export function enableTCPADB(usbSerial: string, port = 5555): Promise<WirelessConnection> {
+  return request<WirelessConnection>('admin/devices/tcp/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ usbSerial, port }),
+  });
+}
+
+export function setUserActive(userId: number, active: boolean): Promise<{ success: boolean; active: boolean }> {
+  return request(`admin/users/${userId}/status`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ active }),
+  });
+}
+
+
+export interface DeviceSecurityStatus {
+  deviceId: string;
+  pinConfigured: boolean;
+  autoUnlock: boolean;
+  strategyId: string;
+  updatedAt?: string;
+}
+
+export function getDeviceSecurity(deviceId: string): Promise<DeviceSecurityStatus> {
+  return request<DeviceSecurityStatus>(`admin/devices/${encodeURIComponent(deviceId)}/security`);
+}
+
+export function setDevicePIN(deviceId: string, pin: string): Promise<{ success: boolean; pinConfigured: boolean }> {
+  return request(`admin/devices/${encodeURIComponent(deviceId)}/security/pin`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin }),
+  });
+}
+
+export function clearDevicePIN(deviceId: string): Promise<{ success: boolean; pinConfigured: boolean; autoUnlock: boolean }> {
+  return request(`admin/devices/${encodeURIComponent(deviceId)}/security/pin`, { method: 'DELETE' });
+}
+
+export function setDeviceAutoUnlock(deviceId: string, enabled: boolean): Promise<{ success: boolean; autoUnlock: boolean }> {
+  return request(`admin/devices/${encodeURIComponent(deviceId)}/security/auto-unlock`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export interface UnlockStrategy {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export function listUnlockStrategies(): Promise<{ strategies: UnlockStrategy[] }> {
+  return request<{ strategies: UnlockStrategy[] }>('admin/unlock-strategies');
+}
+
+export function setDeviceUnlockStrategy(deviceId: string, strategyId: string): Promise<{ success: boolean; strategyId: string }> {
+  return request(`admin/devices/${encodeURIComponent(deviceId)}/security/strategy`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ strategyId }),
+  });
+}
+
+export function getMyDeviceVideoQuality(deviceId: string): Promise<DeviceVideoQuality> {
+  return request<DeviceVideoQuality>(`me/device-quality?deviceId=${encodeURIComponent(deviceId)}`);
+}
+export function setMyDeviceVideoQuality(deviceId: string, preferredQuality: string): Promise<{success:boolean;preferredQuality:string}> {
+  return request('me/device-quality', { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({deviceId,preferredQuality}) });
+}
+export function getUserDeviceMaxQuality(userId: number, deviceId: string): Promise<{maxQuality:string}> {
+  return request<{maxQuality:string}>(`admin/users/${userId}/devices/${encodeURIComponent(deviceId)}/quality`);
+}
+export function setUserDeviceMaxQuality(userId: number, deviceId: string, maxQuality: string): Promise<{success:boolean;maxQuality:string}> {
+  return request(`admin/users/${userId}/devices/${encodeURIComponent(deviceId)}/quality`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({maxQuality}) });
+}

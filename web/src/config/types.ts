@@ -5,3 +5,5 @@ export interface RuntimeConfig {
   basePath: string;
   apiBase: string;
 }
+
+export interface SystemRuntimeSettings { originCheckEnabled: boolean; allowedOrigins: string[]; videoTransport: 'websocket' | 'webrtc'; }

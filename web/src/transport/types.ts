@@ -22,6 +22,7 @@ export interface TransportClient {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   sendControl(event: ControlEvent): void;
+  setAudioEnabled(enabled: boolean): void;
   onVideoPacket(callback: (packet: VideoPacket) => void): void;
   onStatus?(callback: (message: string) => void): void;
 }

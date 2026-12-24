@@ -6,32 +6,25 @@ import (
 	"strings"
 )
 
-// CheckOrigin validates a browser Origin header. When enabled is false,
-// Origin validation is explicitly bypassed. When allowedOrigin is configured,
-// the Origin must match it exactly; otherwise same-origin host validation is used.
-func CheckOrigin(r *http.Request, enabled bool, allowedOrigin string) bool {
+type OriginPolicy func() (enabled bool, allowed []string)
+
+func CheckOrigin(r *http.Request, enabled bool, allowedOrigins []string) bool {
 	if !enabled {
 		return true
 	}
-
-	origin := r.Header.Get("Origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return false
 	}
-
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
+	for _, candidate := range allowedOrigins {
+		if strings.EqualFold(origin, candidate) {
+			return true
+		}
 	}
-	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-
-	if allowedOrigin != "" {
-		return strings.EqualFold(origin, allowedOrigin)
-	}
+	// Empty allowlist means same-origin only, never allow arbitrary origins.
 	return strings.EqualFold(u.Host, r.Host)
 }

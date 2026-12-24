@@ -1,11 +1,13 @@
 import type { ControlEvent, TransportClient, VideoPacket } from './types';
 import { websocketUrl } from '../config/runtime';
+import { OpusAudioPlayer } from './audio';
 
 const HEADER_SIZE = 20;
 const MAGIC = [0x52, 0x43, 0x56, 0x31]; // "RCV1"
 const VERSION = 1;
 const CODEC_H264 = 1;
 const FLAG_KEY_FRAME = 0x01;
+const AUDIO_HEADER_SIZE = 24;
 const CONNECT_TIMEOUT_MS = 10_000;
 const MAX_RECONNECT_DELAY_MS = 15_000;
 
@@ -50,6 +52,8 @@ export class WebSocketClient implements TransportClient {
   private reconnectTimer?: number;
   private reconnectDelay = 1_000;
   private opening?: Promise<void>;
+  private audioEnabled = false;
+  private audioPlayer = new OpusAudioPlayer();
 
   async connect(): Promise<void> {
     if (this.socket?.readyState === WebSocket.OPEN) return;
@@ -82,11 +86,17 @@ export class WebSocketClient implements TransportClient {
         window.clearTimeout(timeout);
         this.reconnectDelay = 1_000;
         this.statusCallback?.('视频通道已连接，等待手机画面');
+        if (this.audioEnabled) socket.send(JSON.stringify({ type: 'audio', action: 'subscribe' }));
         resolve();
       };
 
       socket.onmessage = event => {
         if (!(event.data instanceof ArrayBuffer)) return;
+        const bytes = new Uint8Array(event.data);
+        if (bytes.byteLength >= 4 && bytes[0] === 0x52 && bytes[1] === 0x43 && bytes[2] === 0x41 && bytes[3] === 0x31) {
+          void this.handleAudioMessage(event.data);
+          return;
+        }
         try {
           this.callback?.(parseVideoMessage(event.data));
         } catch (error) {
@@ -129,6 +139,8 @@ export class WebSocketClient implements TransportClient {
 
   async disconnect(): Promise<void> {
     this.closedByClient = true;
+    this.audioEnabled = false;
+    await this.audioPlayer.close();
     if (this.reconnectTimer !== undefined) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -138,6 +150,35 @@ export class WebSocketClient implements TransportClient {
     if (socket && socket.readyState < WebSocket.CLOSING) {
       socket.close(1000, 'client disconnect');
     }
+  }
+
+  private async handleAudioMessage(buffer: ArrayBuffer): Promise<void> {
+    try {
+      if (buffer.byteLength < AUDIO_HEADER_SIZE) throw new Error('音频数据头不完整');
+      const view = new DataView(buffer);
+      if (view.getUint8(4) !== 1 || view.getUint8(5) !== 1) throw new Error('不支持的音频数据格式');
+      const sampleRate = view.getUint32(8, false);
+      const pts = Number(view.getBigUint64(12, false));
+      const size = view.getUint32(20, false);
+      if (!size || size !== buffer.byteLength - AUDIO_HEADER_SIZE) throw new Error('音频数据长度错误');
+      if (this.audioEnabled) {
+        await this.audioPlayer.push({
+          data: new Uint8Array(buffer, AUDIO_HEADER_SIZE, size),
+          pts, sampleRate, channels: view.getUint8(6),
+        });
+      }
+    } catch (error) {
+      console.error('[audio] packet handling failed', error);
+      this.statusCallback?.(error instanceof Error ? error.message : '音频处理失败');
+    }
+  }
+
+  setAudioEnabled(enabled: boolean): void {
+    this.audioEnabled = enabled;
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({ type: 'audio', action: enabled ? 'subscribe' : 'unsubscribe' }));
+    }
+    if (!enabled) void this.audioPlayer.close();
   }
 
   sendControl(event: ControlEvent): void {

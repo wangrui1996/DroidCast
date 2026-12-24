@@ -13,27 +13,32 @@ import (
 	"remote-control/server/internal/transport"
 )
 
-type Server struct {
-	api                *pion.API
-	originCheckEnabled bool
-	allowedOrigin      string
-	onControl          transport.ControlHandler
-	mu                 sync.RWMutex
-	peers              map[*pion.PeerConnection]*pion.TrackLocalStaticSample
-	lastPTS            time.Duration
-	writeMu            sync.Mutex
-	cachedSPS          []byte
-	cachedPPS          []byte
-	cachedKeyFrame     []byte
+type peerTracks struct {
+	video        *pion.TrackLocalStaticSample
+	audio        *pion.TrackLocalStaticSample
+	audioEnabled bool
 }
 
-func New(originCheckEnabled bool, allowedOrigin string, onControl transport.ControlHandler) *Server {
+type Server struct {
+	api            *pion.API
+	originPolicy   security.OriginPolicy
+	onControl      transport.ControlHandler
+	mu             sync.RWMutex
+	peers          map[*pion.PeerConnection]*peerTracks
+	lastPTS        time.Duration
+	lastAudioPTS   time.Duration
+	writeMu        sync.Mutex
+	cachedSPS      []byte
+	cachedPPS      []byte
+	cachedKeyFrame []byte
+}
+
+func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler) *Server {
 	return &Server{
-		api:                pion.NewAPI(),
-		originCheckEnabled: originCheckEnabled,
-		allowedOrigin:      allowedOrigin,
-		onControl:          onControl,
-		peers:              make(map[*pion.PeerConnection]*pion.TrackLocalStaticSample),
+		api:          pion.NewAPI(),
+		originPolicy: originPolicy,
+		onControl:    onControl,
+		peers:        make(map[*pion.PeerConnection]*peerTracks),
 	}
 }
 func (s *Server) Mount(mux *http.ServeMux) { mux.HandleFunc("/api/webrtc/offer", s.offer) }
@@ -44,7 +49,8 @@ type offerRequest struct {
 }
 
 func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
-	if !security.CheckOrigin(r, s.originCheckEnabled, s.allowedOrigin) {
+	enabled, allowed := s.originPolicy()
+	if !security.CheckOrigin(r, enabled, allowed) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
@@ -73,8 +79,34 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	audioTrack, err := pion.NewTrackLocalStaticSample(pion.RTPCodecCapability{
+		MimeType: pion.MimeTypeOpus, ClockRate: 48000, Channels: 2,
+		SDPFmtpLine: "minptime=10;useinbandfec=1",
+	}, "audio", "remote")
+	if err != nil {
+		_ = pc.Close()
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if _, err = pc.AddTrack(audioTrack); err != nil {
+		_ = pc.Close()
+		http.Error(w, err.Error(), 500)
+		return
+	}
 	pc.OnDataChannel(func(dc *pion.DataChannel) {
 		dc.OnMessage(func(msg pion.DataChannelMessage) {
+			var command struct {
+				Type   string `json:"type"`
+				Action string `json:"action"`
+			}
+			if json.Unmarshal(msg.Data, &command) == nil && command.Type == "audio" {
+				s.mu.Lock()
+				if peer := s.peers[pc]; peer != nil {
+					peer.audioEnabled = command.Action == "subscribe"
+				}
+				s.mu.Unlock()
+				return
+			}
 			var ev transport.ControlEvent
 			if json.Unmarshal(msg.Data, &ev) == nil && s.onControl != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -96,7 +128,7 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	s.mu.Lock()
-	s.peers[pc] = track
+	s.peers[pc] = &peerTracks{video: track, audio: audioTrack}
 	s.mu.Unlock()
 
 	if err = pc.SetRemoteDescription(pion.SessionDescription{Type: pion.SDPTypeOffer, SDP: req.SDP}); err != nil {
@@ -126,6 +158,13 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"type": "answer", "sdp": pc.LocalDescription().SDP})
 }
+
+func (s *Server) ViewerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.peers)
+}
+
 func (s *Server) PublishVideo(ctx context.Context, p transport.VideoPacket) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -148,8 +187,8 @@ func (s *Server) PublishVideo(ctx context.Context, p transport.VideoPacket) erro
 	}
 
 	tracks := make([]*pion.TrackLocalStaticSample, 0, len(s.peers))
-	for _, track := range s.peers {
-		tracks = append(tracks, track)
+	for _, peer := range s.peers {
+		tracks = append(tracks, peer.video)
 	}
 	duration := time.Second / 30
 	if p.PTS > s.lastPTS && s.lastPTS > 0 {
@@ -177,6 +216,46 @@ func (s *Server) PublishVideo(ctx context.Context, p transport.VideoPacket) erro
 	return nil
 }
 
+func (s *Server) PublishAudio(ctx context.Context, p transport.AudioPacket) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.Codec != "opus" || len(p.Data) == 0 {
+		return nil
+	}
+	s.mu.RLock()
+	tracks := make([]*pion.TrackLocalStaticSample, 0, len(s.peers))
+	for _, peer := range s.peers {
+		if peer.audioEnabled {
+			tracks = append(tracks, peer.audio)
+		}
+	}
+	s.mu.RUnlock()
+	if len(tracks) == 0 {
+		return nil
+	}
+	duration := 20 * time.Millisecond
+	s.mu.Lock()
+	if p.PTS > s.lastAudioPTS && s.lastAudioPTS > 0 {
+		delta := p.PTS - s.lastAudioPTS
+		if delta > 0 && delta < 200*time.Millisecond {
+			duration = delta
+		}
+	}
+	if p.PTS > s.lastAudioPTS {
+		s.lastAudioPTS = p.PTS
+	}
+	s.mu.Unlock()
+	sample := media.Sample{Data: p.Data, Duration: duration}
+	for _, track := range tracks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_ = track.WriteSample(sample)
+	}
+	return nil
+}
+
 func (s *Server) replayCachedVideo(pc *pion.PeerConnection) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -197,10 +276,10 @@ func (s *Server) replayCachedVideo(pc *pion.PeerConnection) {
 		return
 	}
 	if len(config) > 0 {
-		_ = track.WriteSample(media.Sample{Data: config, Duration: time.Second / 30})
+		_ = track.video.WriteSample(media.Sample{Data: config, Duration: time.Second / 30})
 	}
 	if len(keyFrame) > 0 {
-		_ = track.WriteSample(media.Sample{Data: keyFrame, Duration: time.Second / 30})
+		_ = track.video.WriteSample(media.Sample{Data: keyFrame, Duration: time.Second / 30})
 	}
 }
 

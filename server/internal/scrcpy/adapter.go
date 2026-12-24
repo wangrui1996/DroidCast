@@ -19,12 +19,14 @@ import (
 
 	"remote-control/server/internal/adb"
 	"remote-control/server/internal/transport"
+	"remote-control/server/internal/videoquality"
 )
 
 const remoteServerPath = "/data/local/tmp/scrcpy-server.jar"
 const socketName = "scrcpy"
 const maxVideoPacketSize = 64 << 20
 const deviceNameSize = 64
+const keyCodeWakeup = 224
 const videoStreamMetadataSize = 12
 
 var versionPattern = regexp.MustCompile(`(?m)^scrcpy\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)`)
@@ -34,21 +36,28 @@ type Adapter struct {
 	scrcpyPath string
 	serverPath string
 
-	mu           sync.RWMutex
-	serial       string
-	localForward string
-	cancel       context.CancelFunc
-	done         chan struct{}
-	processErr   error
-	videoConn    net.Conn
-	controlConn  net.Conn
-	streamDone   chan struct{}
-	streamErr    error
-	videoWidth   uint16
-	videoHeight  uint16
-	videoPublish func(context.Context, transport.VideoPacket) error
-	writeMu      sync.Mutex
-	running      bool
+	mu              sync.RWMutex
+	serial          string
+	localForward    string
+	cancel          context.CancelFunc
+	done            chan struct{}
+	processErr      error
+	videoConn       net.Conn
+	audioConn       net.Conn
+	controlConn     net.Conn
+	streamDone      chan struct{}
+	streamErr       error
+	videoWidth      uint16
+	videoHeight     uint16
+	videoPublish    func(context.Context, transport.VideoPacket) error
+	audioPublish    func(context.Context, transport.AudioPacket) error
+	audioEnabled    bool
+	audioCodec      string
+	audioSampleRate uint32
+	audioChannels   uint32
+	audioStreamErr  error
+	writeMu         sync.Mutex
+	running         bool
 }
 
 func New(client adb.Client, scrcpyPath, serverPath string) *Adapter {
@@ -218,9 +227,28 @@ func (a *Adapter) SetVideoPublisher(publish func(context.Context, transport.Vide
 	a.mu.Unlock()
 }
 
+func (a *Adapter) SetAudioPublisher(publish func(context.Context, transport.AudioPacket) error) {
+	a.mu.Lock()
+	a.audioPublish = publish
+	a.mu.Unlock()
+}
+
 // Start starts a matching Scrcpy server, opens its video/control sockets and
 // begins forwarding H.264 access units. This implementation targets Scrcpy 2.x+.
 func (a *Adapter) Start(ctx context.Context, serial string) error {
+	return a.StartWithQuality(ctx, serial, videoquality.Default())
+}
+
+func (a *Adapter) StartWithQuality(ctx context.Context, serial string, profile videoquality.Profile) error {
+	if err := a.startWithQuality(ctx, serial, profile, true); err == nil {
+		return nil
+	} else {
+		log.Printf("[scrcpy] audio-enabled startup failed; retrying video-only: %v", err)
+	}
+	return a.startWithQuality(ctx, serial, profile, false)
+}
+
+func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile videoquality.Profile, enableAudio bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.running && a.isProcessAliveLocked() && a.isStreamAliveLocked() {
@@ -232,12 +260,15 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 	// A dead process or failed video stream must not poison the next Connect.
 	if a.running {
 		oldSerial, oldForward, oldCancel := a.serial, a.localForward, a.cancel
-		videoConn, controlConn := a.videoConn, a.controlConn
+		videoConn, audioConn, controlConn := a.videoConn, a.audioConn, a.controlConn
 		a.running = false
 		a.serial, a.localForward, a.cancel, a.done = "", "", nil, nil
-		a.videoConn, a.controlConn, a.streamDone = nil, nil, nil
+		a.videoConn, a.audioConn, a.controlConn, a.streamDone = nil, nil, nil, nil
 		if videoConn != nil {
 			_ = videoConn.Close()
+		}
+		if audioConn != nil {
+			_ = audioConn.Close()
 		}
 		if controlConn != nil {
 			_ = controlConn.Close()
@@ -283,8 +314,20 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 	args := []string{
 		"CLASSPATH=" + remoteServerPath,
 		"app_process", "/", "com.genymobile.scrcpy.Server", version,
-		"log_level=info", "audio=false", "video=true", "control=true",
+		"log_level=info", "audio=" + strconv.FormatBool(enableAudio), "video=true", "control=true",
 		"tunnel_forward=true", "send_dummy_byte=true",
+	}
+	if enableAudio {
+		args = append(args, "require_audio=true", "audio_codec=opus")
+	}
+	if profile.BitRate != "" {
+		args = append(args, "video_bit_rate="+profile.BitRate)
+	}
+	if profile.MaxFPS > 0 {
+		args = append(args, "max_fps="+strconv.Itoa(profile.MaxFPS))
+	}
+	if profile.MaxSize > 0 {
+		args = append(args, "max_size="+strconv.Itoa(profile.MaxSize))
 	}
 	go func() {
 		_, runErr := a.adb.Shell(runCtx, serial, args...)
@@ -301,9 +344,12 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 		_ = a.adb.RemoveForward(context.Background(), serial, localForward)
 		return fmt.Errorf("connect Scrcpy video socket: %w", err)
 	}
-	var controlConn net.Conn
+	var audioConn, controlConn net.Conn
 	cleanup := func() {
 		_ = videoConn.Close()
+		if audioConn != nil {
+			_ = audioConn.Close()
+		}
 		if controlConn != nil {
 			_ = controlConn.Close()
 		}
@@ -319,6 +365,16 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 	}
 	if deadline, ok := dialCtx.Deadline(); ok {
 		_ = videoConn.SetReadDeadline(deadline)
+	}
+	if enableAudio {
+		audioConn, err = dialScrcpySocket(dialCtx, &dialer, port, processDone, processErr)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("connect Scrcpy audio socket: %w", err)
+		}
+		if deadline, ok := dialCtx.Deadline(); ok {
+			_ = audioConn.SetReadDeadline(deadline)
+		}
 	}
 	controlConn, err = dialScrcpySocket(dialCtx, &dialer, port, processDone, processErr)
 	if err != nil {
@@ -348,6 +404,24 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 		cleanup()
 		return fmt.Errorf("invalid Scrcpy video dimensions %dx%d", width, height)
 	}
+	var audioCodec string
+	var audioRate, audioChannels uint32
+	if enableAudio {
+		var audioMeta [4]byte
+		if _, err := io.ReadFull(audioConn, audioMeta[:]); err != nil {
+			cleanup()
+			return fmt.Errorf("read Scrcpy audio codec metadata: %w", err)
+		}
+		audioCodec = string(audioMeta[:])
+		if audioCodec != "opus" {
+			cleanup()
+			return fmt.Errorf("unsupported Scrcpy audio codec %q (expected opus)", audioCodec)
+		}
+		// Scrcpy encodes audio as Opus. Opus decoding uses a 48 kHz clock;
+		// Android playback capture is exposed as stereo by this server mode.
+		audioRate, audioChannels = 48000, 2
+		_ = audioConn.SetReadDeadline(time.Time{})
+	}
 
 	a.serial = serial
 	a.localForward = localForward
@@ -355,7 +429,11 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 	a.done = processDone
 	a.processErr = nil
 	a.videoConn = videoConn
+	a.audioConn = audioConn
 	a.controlConn = controlConn
+	a.audioEnabled = enableAudio
+	a.audioCodec, a.audioSampleRate, a.audioChannels = audioCodec, audioRate, audioChannels
+	a.audioStreamErr = nil
 	a.streamDone = make(chan struct{})
 	a.streamErr = nil
 	a.videoWidth = uint16(width)
@@ -363,6 +441,9 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 	_ = videoConn.SetReadDeadline(time.Time{})
 	a.running = true
 	go a.readVideo(runCtx, videoConn, a.streamDone)
+	if enableAudio {
+		go a.readAudio(runCtx, audioConn)
+	}
 	go func() {
 		<-processDone
 		a.mu.Lock()
@@ -486,13 +567,66 @@ func (a *Adapter) readVideo(ctx context.Context, conn net.Conn, done chan struct
 	}
 }
 
+func (a *Adapter) readAudio(ctx context.Context, conn net.Conn) {
+	for {
+		var header [12]byte
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
+			if ctx.Err() == nil {
+				a.setAudioStreamError(fmt.Errorf("read Scrcpy audio frame header: %w", err))
+			}
+			return
+		}
+		ptsFlags := binary.BigEndian.Uint64(header[:8])
+		isConfig := ptsFlags&(uint64(1)<<63) != 0
+		size := binary.BigEndian.Uint32(header[8:12])
+		if size == 0 || size > 1<<20 {
+			a.setAudioStreamError(fmt.Errorf("invalid Scrcpy audio packet size %d", size))
+			return
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(conn, data); err != nil {
+			if ctx.Err() == nil {
+				a.setAudioStreamError(fmt.Errorf("read Scrcpy audio payload: %w", err))
+			}
+			return
+		}
+		if isConfig {
+			continue
+		}
+		pts := ptsFlags & ((uint64(1) << 62) - 1)
+		a.mu.RLock()
+		publish, codec, rate, channels := a.audioPublish, a.audioCodec, a.audioSampleRate, a.audioChannels
+		a.mu.RUnlock()
+		if publish != nil {
+			if err := publish(ctx, transport.AudioPacket{Data: data, PTS: time.Duration(pts) * time.Microsecond, Codec: codec, SampleRate: rate, Channels: channels}); err != nil && ctx.Err() == nil {
+				log.Printf("[scrcpy] publish audio packet: %v", err)
+			}
+		}
+	}
+}
+
+func (a *Adapter) setAudioStreamError(err error) {
+	a.mu.Lock()
+	a.audioStreamErr = err
+	conn := a.audioConn
+	a.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	log.Printf("[scrcpy] audio stream stopped: %v", err)
+}
+
 func (a *Adapter) setStreamError(err error) {
 	a.mu.Lock()
 	a.streamErr = err
 	cancel := a.cancel
 	controlConn := a.controlConn
+	audioConn := a.audioConn
 	a.mu.Unlock()
 	log.Printf("[scrcpy] video stream stopped: %v", err)
+	if audioConn != nil {
+		_ = audioConn.Close()
+	}
 	if controlConn != nil {
 		_ = controlConn.Close()
 	}
@@ -534,6 +668,15 @@ func (a *Adapter) SendControl(ctx context.Context, event transport.ControlEvent)
 	return nil
 }
 
+// WakeDevice sends Android KEYCODE_WAKEUP through the existing Scrcpy
+// control socket. Unlike KEYCODE_POWER, this is not a toggle operation.
+func (a *Adapter) WakeDevice(ctx context.Context) error {
+	return a.SendControl(ctx, transport.ControlEvent{
+		Type:   "system",
+		Action: "wakeup",
+	})
+}
+
 func encodeControl(event transport.ControlEvent, width, height uint16) ([][]byte, error) {
 	key := func(keyCode uint32) [][]byte { return [][]byte{encodeKey(0, keyCode), encodeKey(1, keyCode)} }
 	switch event.Type {
@@ -554,6 +697,8 @@ func encodeControl(event transport.ControlEvent, width, height uint16) ([][]byte
 		}
 		x := uint32(clamp01(event.X) * float64(width-1))
 		y := uint32(clamp01(event.Y) * float64(height-1))
+		// Scrcpy INJECT_TOUCH_EVENT is a fixed 32-byte message:
+		// type, action, pointer_id, position, pressure, action_button, buttons.
 		msg := make([]byte, 32)
 		msg[0], msg[1] = 2, action
 		binary.BigEndian.PutUint64(msg[2:10], uint64(event.PointerID))
@@ -561,9 +706,15 @@ func encodeControl(event transport.ControlEvent, width, height uint16) ([][]byte
 		binary.BigEndian.PutUint32(msg[14:18], y)
 		binary.BigEndian.PutUint16(msg[18:20], width)
 		binary.BigEndian.PutUint16(msg[20:22], height)
-		binary.BigEndian.PutUint16(msg[22:24], 0xffff)
-		binary.BigEndian.PutUint32(msg[24:28], 0)
-		return [][]byte{msg[:28]}, nil
+
+		pressure := uint16(0xffff)
+		if action == 1 { // ACTION_UP / ACTION_CANCEL
+			pressure = 0
+		}
+		binary.BigEndian.PutUint16(msg[22:24], pressure)
+		binary.BigEndian.PutUint32(msg[24:28], 0) // action_button
+		binary.BigEndian.PutUint32(msg[28:32], 0) // buttons
+		return [][]byte{msg}, nil
 	case "text":
 		if len(event.Text) > 1<<20 {
 			return nil, errors.New("text input is too large")
@@ -588,6 +739,8 @@ func encodeControl(event transport.ControlEvent, width, height uint16) ([][]byte
 			return key(187), nil
 		case "power":
 			return key(26), nil
+		case "wakeup":
+			return key(keyCodeWakeup), nil
 		case "volume_up":
 			return key(24), nil
 		case "volume_down":
@@ -636,13 +789,16 @@ func (a *Adapter) Stop() error {
 		return nil
 	}
 	serial, forward, cancel := a.serial, a.localForward, a.cancel
-	videoConn, controlConn := a.videoConn, a.controlConn
+	videoConn, audioConn, controlConn := a.videoConn, a.audioConn, a.controlConn
 	a.running = false
 	a.serial, a.localForward, a.cancel, a.done = "", "", nil, nil
-	a.videoConn, a.controlConn = nil, nil
+	a.videoConn, a.audioConn, a.controlConn = nil, nil, nil
 	a.mu.Unlock()
 	if videoConn != nil {
 		_ = videoConn.Close()
+	}
+	if audioConn != nil {
+		_ = audioConn.Close()
 	}
 	if controlConn != nil {
 		_ = controlConn.Close()
@@ -658,6 +814,12 @@ func (a *Adapter) Stop() error {
 		}
 	}
 	return nil
+}
+
+func (a *Adapter) AudioAvailable() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.running && a.isProcessAliveLocked() && a.isStreamAliveLocked() && a.audioEnabled && a.audioConn != nil && a.audioStreamErr == nil
 }
 
 func (a *Adapter) Running() bool {

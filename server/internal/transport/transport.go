@@ -22,6 +22,14 @@ type VideoPacket struct {
 	Codec    string
 }
 
+type AudioPacket struct {
+	Data       []byte
+	PTS        time.Duration
+	Codec      string
+	SampleRate uint32
+	Channels   uint32
+}
+
 type ControlEvent struct {
 	Type      string  `json:"type"`
 	X         float64 `json:"x,omitempty"`
@@ -37,6 +45,7 @@ type ControlHandler func(context.Context, ControlEvent) error
 type Server interface {
 	Mount(*http.ServeMux)
 	PublishVideo(context.Context, VideoPacket) error
+	PublishAudio(context.Context, AudioPacket) error
 	Close() error
 }
 

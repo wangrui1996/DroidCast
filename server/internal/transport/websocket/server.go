@@ -3,6 +3,7 @@ package websocket
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"log"
@@ -16,11 +17,12 @@ import (
 )
 
 type Server struct {
-	upgrader  ws.Upgrader
-	onControl transport.ControlHandler
-	mu        sync.RWMutex
-	writeMu   sync.Mutex
-	clients   map[*ws.Conn]struct{}
+	upgrader         ws.Upgrader
+	onControl        transport.ControlHandler
+	mu               sync.RWMutex
+	writeMu          sync.Mutex
+	clients          map[*ws.Conn]struct{}
+	audioSubscribers map[*ws.Conn]bool
 	// Keep the latest H.264 parameter sets and IDR frame so a newly opened
 	// browser subscription can decode an already-running Scrcpy session.
 	cachedSPS      []byte
@@ -29,17 +31,19 @@ type Server struct {
 	closed         bool
 }
 
-func New(originCheckEnabled bool, allowedOrigin string, onControl transport.ControlHandler) *Server {
+func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler) *Server {
 	return &Server{
 		upgrader: ws.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 			CheckOrigin: func(r *http.Request) bool {
-				return security.CheckOrigin(r, originCheckEnabled, allowedOrigin)
+				enabled, allowed := originPolicy()
+				return security.CheckOrigin(r, enabled, allowed)
 			},
 		},
-		onControl: onControl,
-		clients:   make(map[*ws.Conn]struct{}),
+		onControl:        onControl,
+		clients:          make(map[*ws.Conn]struct{}),
+		audioSubscribers: make(map[*ws.Conn]bool),
 	}
 }
 
@@ -77,6 +81,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if replayErr != nil {
 		s.mu.Lock()
 		delete(s.clients, c)
+		delete(s.audioSubscribers, c)
 		s.mu.Unlock()
 		s.writeMu.Unlock()
 		_ = c.Close()
@@ -88,6 +93,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, c)
+		delete(s.audioSubscribers, c)
 		s.mu.Unlock()
 		_ = c.Close()
 	}()
@@ -103,6 +109,20 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
+		var command struct {
+			Type   string `json:"type"`
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(data, &command) == nil && command.Type == "audio" {
+			s.mu.Lock()
+			if command.Action == "subscribe" {
+				s.audioSubscribers[c] = true
+			} else {
+				delete(s.audioSubscribers, c)
+			}
+			s.mu.Unlock()
+			continue
+		}
 		var event transport.ControlEvent
 		if err := json.Unmarshal(data, &event); err != nil {
 			log.Printf("[websocket] invalid control event: %v", err)
@@ -116,6 +136,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 	}
+}
+
+func (s *Server) ViewerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.clients)
 }
 
 func (s *Server) PublishVideo(ctx context.Context, packet transport.VideoPacket) error {
@@ -146,6 +172,61 @@ func (s *Server) PublishVideo(ctx context.Context, packet transport.VideoPacket)
 		if err := s.writeFrame(client, frame); err != nil {
 			s.mu.Lock()
 			delete(s.clients, client)
+			s.mu.Unlock()
+			_ = client.Close()
+		}
+	}
+	return nil
+}
+
+func (s *Server) PublishAudio(ctx context.Context, packet transport.AudioPacket) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if packet.Codec != "opus" || len(packet.Data) == 0 {
+		return errors.New("unsupported or empty audio packet")
+	}
+	s.mu.RLock()
+	subscribed := false
+	for _, enabled := range s.audioSubscribers {
+		if enabled {
+			subscribed = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if !subscribed {
+		return nil
+	}
+	frame := make([]byte, 24+len(packet.Data))
+	copy(frame[:4], "RCA1")
+	frame[4] = 1
+	frame[5] = 1 // Opus
+	frame[6] = byte(packet.Channels)
+	binary.BigEndian.PutUint32(frame[8:12], packet.SampleRate)
+	pts := packet.PTS.Microseconds()
+	if pts < 0 {
+		pts = 0
+	}
+	binary.BigEndian.PutUint64(frame[12:20], uint64(pts))
+	binary.BigEndian.PutUint32(frame[20:24], uint32(len(packet.Data)))
+	copy(frame[24:], packet.Data)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.RLock()
+	clients := make([]*ws.Conn, 0, len(s.audioSubscribers))
+	for client, enabled := range s.audioSubscribers {
+		if enabled {
+			clients = append(clients, client)
+		}
+	}
+	s.mu.RUnlock()
+	for _, client := range clients {
+		if err := s.writeFrame(client, frame); err != nil {
+			s.mu.Lock()
+			delete(s.clients, client)
+			delete(s.audioSubscribers, client)
 			s.mu.Unlock()
 			_ = client.Close()
 		}
@@ -218,6 +299,7 @@ func (s *Server) Close() error {
 	for client := range s.clients {
 		_ = client.Close()
 		delete(s.clients, client)
+		delete(s.audioSubscribers, client)
 	}
 	return nil
 }

@@ -1,3 +1,6 @@
+# TypeScript build cache
+*.tsbuildinfo
+
 web/node_modules/
 web/dist/
 server/vendor/

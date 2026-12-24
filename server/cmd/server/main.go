@@ -5,18 +5,21 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"remote-control/server/internal/accounts"
 	"remote-control/server/internal/adb"
 	"remote-control/server/internal/api"
 	"remote-control/server/internal/config"
 	"remote-control/server/internal/device"
 	"remote-control/server/internal/scrcpy"
+	"remote-control/server/internal/settings"
 	"remote-control/server/internal/transport"
-	rtc "remote-control/server/internal/transport/webrtc"
-	ws "remote-control/server/internal/transport/websocket"
+	"remote-control/server/internal/transportmanager"
 )
 
 func main() {
@@ -24,49 +27,86 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(cfg.DatabasePath), 0750); err != nil {
+		log.Fatalf("create database directory: %v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
+	store, err := settings.Open(ctx, cfg.DatabasePath, cfg.AdminToken)
+	if err != nil {
+		log.Fatalf("open settings database: %v", err)
+	}
+	defer store.Close()
+	accountStore, err := accounts.Open(cfg.DatabasePath)
+	if err != nil {
+		log.Fatalf("open account database: %v", err)
+	}
+	defer accountStore.Close()
+	initial, err := store.Load(ctx)
+	if err != nil {
+		log.Fatalf("load system settings: %v", err)
+	}
+	runtimeSettings := settings.NewManager(store, initial)
 	var scrcpyAdapter *scrcpy.Adapter
-	onControl := func(ctx context.Context, ev transport.ControlEvent) error {
+	t := transportmanager.New(runtimeSettings, func(ctx context.Context, ev transport.ControlEvent) error {
 		if scrcpyAdapter == nil {
 			return errors.New("Scrcpy adapter is not initialized")
 		}
 		return scrcpyAdapter.SendControl(ctx, ev)
-	}
-
-	var t transport.Server
-	switch cfg.Transport {
-	case config.WebSocket:
-		t = ws.New(cfg.OriginCheckEnabled, cfg.AllowedOrigin, onControl)
-	case config.WebRTC:
-		t = rtc.New(cfg.OriginCheckEnabled, cfg.AllowedOrigin, onControl)
-	default:
-		log.Fatal("unsupported transport")
-	}
+	})
 
 	adbClient := adb.New(cfg.ADBPath)
 	scrcpyAdapter = scrcpy.New(adbClient, cfg.ScrcpyPath, cfg.ScrcpyServerPath)
 	scrcpyAdapter.SetVideoPublisher(t.PublishVideo)
+	scrcpyAdapter.SetAudioPublisher(t.PublishAudio)
 	devices := device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	devices.SetAutoUnlockProvider(accountStore)
+	wirelessDevices, err := accountStore.ListWirelessDevices(ctx)
+	if err != nil {
+		log.Fatalf("load saved wireless ADB devices: %v", err)
+	}
+	wirelessTargets := make([]device.WirelessTarget, 0, len(wirelessDevices))
+	for _, wireless := range wirelessDevices {
+		wirelessTargets = append(wirelessTargets, device.WirelessTarget{
+			AndroidSerial: wireless.AndroidSerial,
+			USBSerial:     wireless.USBSerial,
+			TCPSerial:     wireless.TCPSerial,
+			Port:          wireless.Port,
+		})
+	}
+	devices.SetReconnectTargets(wirelessTargets)
 	if err := devices.Start(ctx); err != nil {
 		log.Fatalf("start device manager: %v", err)
 	}
+	// When a TCP-only endpoint exposes its Android serial, migrate any
+	// previous grants/defaults keyed by the endpoint IP:port to that identity.
+	deviceAliases := make(map[string]string)
+	for _, d := range devices.Status().Devices {
+		if !d.IdentityVerified || d.Serial == "" {
+			continue
+		}
+		for _, alias := range []string{d.ActiveSerial, d.USBSerial, d.TCPSerial} {
+			if alias != "" && alias != d.Serial {
+				deviceAliases[alias] = d.Serial
+			}
+		}
+	}
+	if err := accountStore.MigrateDeviceIDs(ctx, deviceAliases); err != nil {
+		log.Fatalf("migrate verified device identities: %v", err)
+	}
 
-	app := api.New(cfg, t, devices)
+	app := api.New(cfg, t, devices, runtimeSettings, accountStore)
 	srv := &http.Server{Addr: cfg.Addr, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 		_ = devices.Close()
 		_ = t.Close()
 	}()
-
-	log.Printf("remote framework listening on %s (transport=%s, origin_check=%t, adb=%s, device_mode=%s)",
-		cfg.Addr, cfg.Transport, cfg.OriginCheckEnabled, cfg.ADBPath, cfg.DeviceMode)
+	log.Printf("remote framework listening on %s (transport=%s, origin_check=%t, adb=%s)", cfg.Addr, initial.VideoTransport, initial.OriginCheckEnabled, cfg.ADBPath)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}

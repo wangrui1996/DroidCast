@@ -5,6 +5,7 @@ export type DecoderStatus = (message: string) => void;
 
 export class H264CanvasDecoder {
   private readonly context: CanvasRenderingContext2D;
+  private readonly backdropContext?: CanvasRenderingContext2D;
   private decoder?: VideoDecoder;
   private sps?: Uint8Array;
   private pps?: Uint8Array;
@@ -18,10 +19,12 @@ export class H264CanvasDecoder {
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly onStatus: DecoderStatus = () => undefined,
+    private readonly backdropCanvas?: HTMLCanvasElement,
   ) {
     const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (!context) throw new Error('Canvas 2D is unavailable');
     this.context = context;
+    this.backdropContext = backdropCanvas?.getContext('2d', { alpha: false, desynchronized: true }) ?? undefined;
   }
 
   push(packet: VideoPacket): void {
@@ -150,6 +153,13 @@ export class H264CanvasDecoder {
       this.context.fillStyle = '#000';
       this.context.fillRect(0, 0, width, height);
       this.context.drawImage(frame, 0, 0, width, height);
+      if (this.backdropCanvas) {
+        if (this.backdropCanvas.width !== width || this.backdropCanvas.height !== height) {
+          this.backdropCanvas.width = width;
+          this.backdropCanvas.height = height;
+        }
+        this.backdropContext?.drawImage(frame, 0, 0, width, height);
+      }
       if (!this.frameRendered) {
         this.frameRendered = true;
         this.onStatus('视频已连接');
@@ -186,5 +196,3 @@ export class H264CanvasDecoder {
     this.resetDecoder();
   }
 }
-
-
