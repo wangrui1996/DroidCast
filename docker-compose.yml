@@ -1,0 +1,22 @@
+services:
+  droidcast:
+    image: droidcast:latest
+    container_name: droidcast
+    restart: unless-stopped
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    network_mode: host
+
+    env_file:
+      - .env
+
+    volumes:
+      - ./data:/data
+      - ./adb:/root/.android
+      - /dev/bus/usb:/dev/bus/usb
+
+    device_cgroup_rules:
+      - "c 189:* rmw"
