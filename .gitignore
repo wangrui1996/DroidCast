@@ -1,7 +1,24 @@
-# TypeScript build cache
+# Release artifacts
+/release/
+
+# Runtime data
+/data/
+/adb/
+
+# Runtime configuration
+.env
+.env.*
+!.env.example
+
+# Frontend build
+/web/dist/
+/web/node_modules/
 *.tsbuildinfo
 
-web/node_modules/
-web/dist/
-server/vendor/
-.env
+# Debug binaries
+__debug_bin*
+
+# ADB private keys
+adbkey
+adbkey.pub
+*.adb_key
