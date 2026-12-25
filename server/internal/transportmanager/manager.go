@@ -13,13 +13,15 @@ import (
 
 type Manager struct {
 	settings  *settings.Manager
+	hub       *transport.VideoHub
 	websocket *ws.Server
 	webrtc    *rtc.Server
 }
 
 func New(cfg *settings.Manager, onControl transport.ControlHandler) *Manager {
 	policy := func() (bool, []string) { v := cfg.Get(); return v.OriginCheckEnabled, v.AllowedOrigins }
-	return &Manager{settings: cfg, websocket: ws.New(policy, onControl), webrtc: rtc.New(policy, onControl)}
+	hub := transport.NewVideoHub()
+	return &Manager{settings: cfg, hub: hub, websocket: ws.New(policy, onControl, hub), webrtc: rtc.New(policy, onControl, hub)}
 }
 
 func (m *Manager) Mount(mux *http.ServeMux) {
@@ -50,19 +52,7 @@ func (m *Manager) ViewerCount() int {
 }
 
 func (m *Manager) PublishVideo(ctx context.Context, p transport.VideoPacket) error {
-	var errs []error
-	// Publish to both implementations. Only the selected transport accepts new
-	// sessions, while existing sessions on the previous transport keep receiving.
-	if err := m.websocket.PublishVideo(ctx, p); err != nil {
-		errs = append(errs, err)
-	}
-	if err := m.webrtc.PublishVideo(ctx, p); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) == 2 {
-		return errors.Join(errs...)
-	}
-	return nil
+	return m.hub.Publish(ctx, p)
 }
 func (m *Manager) PublishAudio(ctx context.Context, p transport.AudioPacket) error {
 	var errs []error
@@ -77,4 +67,12 @@ func (m *Manager) PublishAudio(ctx context.Context, p transport.AudioPacket) err
 	}
 	return nil
 }
-func (m *Manager) Close() error { return errors.Join(m.websocket.Close(), m.webrtc.Close()) }
+func (m *Manager) WaitVideoReady(ctx context.Context) error { return m.hub.WaitReady(ctx) }
+func (m *Manager) ResetVideoCache()                         { m.hub.Reset(); m.DropSubscribers() }
+func (m *Manager) DropSubscribers()                         { m.websocket.DropSubscribers(); m.webrtc.DropSubscribers() }
+func (m *Manager) Close() error {
+	m.ResetVideoCache()
+	return errors.Join(m.websocket.Close(), m.webrtc.Close())
+}
+
+var _ transport.Server = (*Manager)(nil)

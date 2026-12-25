@@ -3,6 +3,8 @@ package webrtc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -20,24 +22,22 @@ type peerTracks struct {
 }
 
 type Server struct {
-	api            *pion.API
-	originPolicy   security.OriginPolicy
-	onControl      transport.ControlHandler
-	mu             sync.RWMutex
-	peers          map[*pion.PeerConnection]*peerTracks
-	lastPTS        time.Duration
-	lastAudioPTS   time.Duration
-	writeMu        sync.Mutex
-	cachedSPS      []byte
-	cachedPPS      []byte
-	cachedKeyFrame []byte
+	api          *pion.API
+	originPolicy security.OriginPolicy
+	onControl    transport.ControlHandler
+	mu           sync.RWMutex
+	peers        map[*pion.PeerConnection]*peerTracks
+	lastAudioPTS time.Duration
+	hub          *transport.VideoHub
+	closed       bool
 }
 
-func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler) *Server {
+func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler, hub *transport.VideoHub) *Server {
 	return &Server{
 		api:          pion.NewAPI(),
 		originPolicy: originPolicy,
 		onControl:    onControl,
+		hub:          hub,
 		peers:        make(map[*pion.PeerConnection]*peerTracks),
 	}
 }
@@ -95,6 +95,12 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 	}
 	pc.OnDataChannel(func(dc *pion.DataChannel) {
 		dc.OnMessage(func(msg pion.DataChannelMessage) {
+			s.mu.RLock()
+			active := s.peers[pc] != nil
+			s.mu.RUnlock()
+			if !active {
+				return
+			}
 			var command struct {
 				Type   string `json:"type"`
 				Action string `json:"action"`
@@ -121,13 +127,17 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 		case pion.PeerConnectionStateConnected:
 			s.replayCachedVideo(pc)
 		case pion.PeerConnectionStateFailed, pion.PeerConnectionStateClosed:
-			s.mu.Lock()
-			delete(s.peers, pc)
-			s.mu.Unlock()
+			s.removePeer(pc)
 			_ = pc.Close()
 		}
 	})
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = pc.Close()
+		http.Error(w, "transport closed", 503)
+		return
+	}
 	s.peers[pc] = &peerTracks{video: track, audio: audioTrack}
 	s.mu.Unlock()
 
@@ -151,7 +161,24 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	<-gather
+	select {
+	case <-gather:
+	case <-r.Context().Done():
+		s.removePeer(pc)
+		_ = pc.Close()
+		return
+	case <-time.After(15 * time.Second):
+		s.removePeer(pc)
+		_ = pc.Close()
+		http.Error(w, "ICE gathering timeout", 504)
+		return
+	}
+	time.AfterFunc(30*time.Second, func() {
+		if st := pc.ConnectionState(); st == pion.PeerConnectionStateNew || st == pion.PeerConnectionStateConnecting {
+			s.removePeer(pc)
+			_ = pc.Close()
+		}
+	})
 	if pc.ConnectionState() == pion.PeerConnectionStateConnected {
 		s.replayCachedVideo(pc)
 	}
@@ -163,57 +190,6 @@ func (s *Server) ViewerCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.peers)
-}
-
-func (s *Server) PublishVideo(ctx context.Context, p transport.VideoPacket) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	s.mu.Lock()
-	if sps, pps := transport.ExtractH264ParameterSets(p.Data); len(sps) > 0 || len(pps) > 0 {
-		if len(sps) > 0 {
-			s.cachedSPS = append([]byte(nil), sps...)
-		}
-		if len(pps) > 0 {
-			s.cachedPPS = append([]byte(nil), pps...)
-		}
-	}
-	if p.KeyFrame {
-		s.cachedKeyFrame = append([]byte(nil), p.Data...)
-	}
-
-	tracks := make([]*pion.TrackLocalStaticSample, 0, len(s.peers))
-	for _, peer := range s.peers {
-		tracks = append(tracks, peer.video)
-	}
-	duration := time.Second / 30
-	if p.PTS > s.lastPTS && s.lastPTS > 0 {
-		delta := p.PTS - s.lastPTS
-		if delta > 0 && delta < time.Second {
-			duration = delta
-		}
-	}
-	if p.PTS > s.lastPTS {
-		s.lastPTS = p.PTS
-	}
-	s.mu.Unlock()
-
-	sample := media.Sample{Data: p.Data, Duration: duration}
-	for _, track := range tracks {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := track.WriteSample(sample); err != nil {
-			// A peer may still be negotiating. A later keyframe or the cached
-			// replay on Connected will initialize the subscriber.
-			continue
-		}
-	}
-	return nil
 }
 
 func (s *Server) PublishAudio(ctx context.Context, p transport.AudioPacket) error {
@@ -257,54 +233,68 @@ func (s *Server) PublishAudio(ctx context.Context, p transport.AudioPacket) erro
 }
 
 func (s *Server) replayCachedVideo(pc *pion.PeerConnection) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
 	s.mu.RLock()
 	track := s.peers[pc]
-	config := make([]byte, 0, 8+len(s.cachedSPS)+len(s.cachedPPS))
-	if len(s.cachedSPS) > 0 && len(s.cachedPPS) > 0 {
-		config = append(config, 0, 0, 0, 1)
-		config = append(config, s.cachedSPS...)
-		config = append(config, 0, 0, 0, 1)
-		config = append(config, s.cachedPPS...)
-	}
-	keyFrame := append([]byte(nil), s.cachedKeyFrame...)
 	s.mu.RUnlock()
-
 	if track == nil {
 		return
 	}
-	if len(config) > 0 {
-		_ = track.video.WriteSample(media.Sample{Data: config, Duration: time.Second / 30})
+	active := func() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.peers[pc] == track }
+	var lastPTS time.Duration
+	var config []byte
+	count, err := s.hub.Subscribe(pc, active, func(p transport.VideoPacket) error {
+		if pc.ConnectionState() != pion.PeerConnectionStateConnected {
+			return errors.New("WebRTC peer not connected")
+		}
+		if p.Config {
+			config = append([]byte(nil), p.Data...)
+			return nil
+		}
+		data := p.Data
+		if p.KeyFrame && len(config) > 0 {
+			data = append(append([]byte(nil), config...), data...)
+			config = nil
+		}
+		duration := time.Second / 30
+		if delta := p.PTS - lastPTS; lastPTS > 0 && delta > 0 && delta < time.Second {
+			duration = delta
+		}
+		lastPTS = p.PTS
+		return track.video.WriteSample(media.Sample{Data: data, Duration: duration})
+	}, func() { s.removePeer(pc); _ = pc.Close() })
+	if err != nil {
+		log.Printf("[webrtc] video subscription failed: %v", err)
+		return
 	}
-	if len(keyFrame) > 0 {
-		_ = track.video.WriteSample(media.Sample{Data: keyFrame, Duration: time.Second / 30})
-	}
+	log.Printf("[webrtc] video subscriber connected (replay_packets=%d)", count)
 }
 
 func (s *Server) removePeer(pc *pion.PeerConnection) {
 	s.mu.Lock()
 	delete(s.peers, pc)
 	s.mu.Unlock()
+	s.hub.Unsubscribe(pc)
 }
 
 func (s *Server) Close() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.DropSubscribers()
+	return nil
+}
 
+func (s *Server) DropSubscribers() {
 	s.mu.Lock()
 	peers := make([]*pion.PeerConnection, 0, len(s.peers))
 	for pc := range s.peers {
 		peers = append(peers, pc)
 		delete(s.peers, pc)
 	}
+	s.lastAudioPTS = 0
 	s.mu.Unlock()
-
-	// Close outside mu: Pion may synchronously invoke the state callback,
-	// which also updates the peer map.
 	for _, pc := range peers {
+		s.hub.Unsubscribe(pc)
 		_ = pc.Close()
 	}
-	return nil
 }

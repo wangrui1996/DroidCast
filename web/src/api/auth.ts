@@ -1,4 +1,4 @@
-import { apiUrl } from '../config/runtime';
+import { request } from './request';
 
 export interface AuthSession {
   authenticated: boolean;
@@ -6,19 +6,6 @@ export interface AuthSession {
   role: string;
   expiresAt?: string;
   defaultDeviceId?: string;
-}
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(apiUrl(path), {
-    ...init,
-    credentials: 'same-origin',
-    cache: 'no-store',
-  });
-  if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || `请求失败 (${response.status})`);
-  }
-  return await response.json() as T;
 }
 
 export function getSession(): Promise<AuthSession> {

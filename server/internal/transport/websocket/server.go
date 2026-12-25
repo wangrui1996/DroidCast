@@ -1,7 +1,6 @@
 package websocket
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -16,22 +15,22 @@ import (
 	"remote-control/server/internal/transport"
 )
 
-type Server struct {
-	upgrader         ws.Upgrader
-	onControl        transport.ControlHandler
-	mu               sync.RWMutex
-	writeMu          sync.Mutex
-	clients          map[*ws.Conn]struct{}
-	audioSubscribers map[*ws.Conn]bool
-	// Keep the latest H.264 parameter sets and IDR frame so a newly opened
-	// browser subscription can decode an already-running Scrcpy session.
-	cachedSPS      []byte
-	cachedPPS      []byte
-	cachedKeyFrame *transport.VideoPacket
-	closed         bool
+type clientState struct {
+	conn    *ws.Conn
+	writeMu sync.Mutex
+	audio   bool // protected by Server.mu
 }
 
-func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler) *Server {
+type Server struct {
+	upgrader  ws.Upgrader
+	onControl transport.ControlHandler
+	mu        sync.RWMutex
+	clients   map[*ws.Conn]*clientState
+	hub       *transport.VideoHub
+	closed    bool
+}
+
+func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler, hub *transport.VideoHub) *Server {
 	return &Server{
 		upgrader: ws.Upgrader{
 			ReadBufferSize:  4096,
@@ -41,9 +40,9 @@ func New(originPolicy security.OriginPolicy, onControl transport.ControlHandler)
 				return security.CheckOrigin(r, enabled, allowed)
 			},
 		},
-		onControl:        onControl,
-		clients:          make(map[*ws.Conn]struct{}),
-		audioSubscribers: make(map[*ws.Conn]bool),
+		onControl: onControl,
+		hub:       hub,
+		clients:   make(map[*ws.Conn]*clientState),
 	}
 }
 
@@ -55,48 +54,31 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize subscription registration and replay with publication. This
-	// guarantees cached SPS/PPS + IDR are written before any newer live frame.
-	s.writeMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		s.writeMu.Unlock()
 		_ = c.Close()
 		return
 	}
-	s.clients[c] = struct{}{}
-	config := s.cachedConfigLocked()
-	keyFrame := clonePacket(s.cachedKeyFrame)
+	client := &clientState{conn: c}
+	s.clients[c] = client
 	s.mu.Unlock()
-	log.Printf("[websocket] video subscriber connected (cached_config=%t, cached_keyframe=%t)",
-		config != nil, keyFrame != nil)
-	var replayErr error
-	if config != nil {
-		replayErr = s.writePacket(c, *config)
-	}
-	if replayErr == nil && keyFrame != nil {
-		replayErr = s.writePacket(c, *keyFrame)
-	}
-	if replayErr != nil {
-		s.mu.Lock()
-		delete(s.clients, c)
-		delete(s.audioSubscribers, c)
-		s.mu.Unlock()
-		s.writeMu.Unlock()
-		_ = c.Close()
-		log.Printf("[websocket] initial video replay failed: %v", replayErr)
-		return
-	}
-	s.writeMu.Unlock()
-
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, c)
-		delete(s.audioSubscribers, c)
 		s.mu.Unlock()
+		s.hub.Unsubscribe(c)
 		_ = c.Close()
 	}()
+	active := func() bool { s.mu.RLock(); defer s.mu.RUnlock(); _, ok := s.clients[c]; return ok }
+	count, err := s.hub.Subscribe(c, active, func(p transport.VideoPacket) error {
+		return s.writePacket(client, p)
+	}, func() { _ = c.Close() })
+	if err != nil {
+		log.Printf("[websocket] video subscription failed: %v", err)
+		return
+	}
+	log.Printf("[websocket] video subscriber connected (replay_packets=%d)", count)
 
 	c.SetReadLimit(1 << 20)
 	_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -104,6 +86,23 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return c.SetReadDeadline(time.Now().Add(90 * time.Second))
 	})
 
+	heartbeatDone := make(chan struct{})
+	defer close(heartbeatDone)
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatDone:
+				return
+			case <-ticker.C:
+				if err := c.WriteControl(ws.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+					_ = c.Close()
+					return
+				}
+			}
+		}
+	}()
 	for {
 		_, data, err := c.ReadMessage()
 		if err != nil {
@@ -115,10 +114,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if json.Unmarshal(data, &command) == nil && command.Type == "audio" {
 			s.mu.Lock()
-			if command.Action == "subscribe" {
-				s.audioSubscribers[c] = true
-			} else {
-				delete(s.audioSubscribers, c)
+			if current := s.clients[c]; current != nil {
+				current.audio = command.Action == "subscribe"
 			}
 			s.mu.Unlock()
 			continue
@@ -128,7 +125,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[websocket] invalid control event: %v", err)
 			continue
 		}
-		if s.onControl != nil {
+		if active() && s.onControl != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			if err := s.onControl(ctx, event); err != nil {
 				log.Printf("[websocket] control event failed: %v", err)
@@ -144,41 +141,6 @@ func (s *Server) ViewerCount() int {
 	return len(s.clients)
 }
 
-func (s *Server) PublishVideo(ctx context.Context, packet transport.VideoPacket) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	frame, err := transport.MarshalVideoPacket(packet)
-	if err != nil {
-		return err
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return errors.New("websocket transport closed")
-	}
-	s.updateVideoCacheLocked(packet)
-	clients := make([]*ws.Conn, 0, len(s.clients))
-	for client := range s.clients {
-		clients = append(clients, client)
-	}
-	s.mu.Unlock()
-
-	for _, client := range clients {
-		if err := s.writeFrame(client, frame); err != nil {
-			s.mu.Lock()
-			delete(s.clients, client)
-			s.mu.Unlock()
-			_ = client.Close()
-		}
-	}
-	return nil
-}
-
 func (s *Server) PublishAudio(ctx context.Context, packet transport.AudioPacket) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -187,15 +149,14 @@ func (s *Server) PublishAudio(ctx context.Context, packet transport.AudioPacket)
 		return errors.New("unsupported or empty audio packet")
 	}
 	s.mu.RLock()
-	subscribed := false
-	for _, enabled := range s.audioSubscribers {
-		if enabled {
-			subscribed = true
-			break
+	clients := make([]*clientState, 0, len(s.clients))
+	for _, client := range s.clients {
+		if client.audio {
+			clients = append(clients, client)
 		}
 	}
 	s.mu.RUnlock()
-	if !subscribed {
+	if len(clients) == 0 {
 		return nil
 	}
 	frame := make([]byte, 24+len(packet.Data))
@@ -212,29 +173,15 @@ func (s *Server) PublishAudio(ctx context.Context, packet transport.AudioPacket)
 	binary.BigEndian.PutUint32(frame[20:24], uint32(len(packet.Data)))
 	copy(frame[24:], packet.Data)
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.mu.RLock()
-	clients := make([]*ws.Conn, 0, len(s.audioSubscribers))
-	for client, enabled := range s.audioSubscribers {
-		if enabled {
-			clients = append(clients, client)
-		}
-	}
-	s.mu.RUnlock()
 	for _, client := range clients {
 		if err := s.writeFrame(client, frame); err != nil {
-			s.mu.Lock()
-			delete(s.clients, client)
-			delete(s.audioSubscribers, client)
-			s.mu.Unlock()
-			_ = client.Close()
+			_ = client.conn.Close()
 		}
 	}
 	return nil
 }
 
-func (s *Server) writePacket(client *ws.Conn, packet transport.VideoPacket) error {
+func (s *Server) writePacket(client *clientState, packet transport.VideoPacket) error {
 	frame, err := transport.MarshalVideoPacket(packet)
 	if err != nil {
 		return err
@@ -242,64 +189,28 @@ func (s *Server) writePacket(client *ws.Conn, packet transport.VideoPacket) erro
 	return s.writeFrame(client, frame)
 }
 
-func (s *Server) writeFrame(client *ws.Conn, frame []byte) error {
-	_ = client.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	return client.WriteMessage(ws.BinaryMessage, frame)
-}
-
-func (s *Server) updateVideoCacheLocked(packet transport.VideoPacket) {
-	if sps, pps := transport.ExtractH264ParameterSets(packet.Data); len(sps) > 0 || len(pps) > 0 {
-		changed := false
-		if len(sps) > 0 && !bytes.Equal(s.cachedSPS, sps) {
-			s.cachedSPS = append([]byte(nil), sps...)
-			changed = true
-		}
-		if len(pps) > 0 && !bytes.Equal(s.cachedPPS, pps) {
-			s.cachedPPS = append([]byte(nil), pps...)
-			changed = true
-		}
-		// Never pair a keyframe from an old codec configuration with newly
-		// observed parameter sets.
-		if changed {
-			s.cachedKeyFrame = nil
-		}
-	}
-	if packet.KeyFrame {
-		s.cachedKeyFrame = clonePacket(&packet)
-	}
-}
-
-func (s *Server) cachedConfigLocked() *transport.VideoPacket {
-	if len(s.cachedSPS) == 0 || len(s.cachedPPS) == 0 {
-		return nil
-	}
-	data := make([]byte, 0, 8+len(s.cachedSPS)+len(s.cachedPPS))
-	data = append(data, 0, 0, 0, 1)
-	data = append(data, s.cachedSPS...)
-	data = append(data, 0, 0, 0, 1)
-	data = append(data, s.cachedPPS...)
-	return &transport.VideoPacket{Data: data, Codec: "h264"}
-}
-
-func clonePacket(packet *transport.VideoPacket) *transport.VideoPacket {
-	if packet == nil {
-		return nil
-	}
-	clone := *packet
-	clone.Data = append([]byte(nil), packet.Data...)
-	return &clone
+func (s *Server) writeFrame(client *clientState, frame []byte) error {
+	client.writeMu.Lock()
+	defer client.writeMu.Unlock()
+	_ = client.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	return client.conn.WriteMessage(ws.BinaryMessage, frame)
 }
 
 func (s *Server) Close() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
-	for client := range s.clients {
-		_ = client.Close()
-		delete(s.clients, client)
-		delete(s.audioSubscribers, client)
-	}
+	s.mu.Unlock()
+	s.DropSubscribers()
 	return nil
+}
+
+func (s *Server) DropSubscribers() {
+	s.mu.Lock()
+	old := s.clients
+	s.clients = make(map[*ws.Conn]*clientState)
+	s.mu.Unlock()
+	for c := range old {
+		_ = c.Close()
+		s.hub.Unsubscribe(c)
+	}
 }

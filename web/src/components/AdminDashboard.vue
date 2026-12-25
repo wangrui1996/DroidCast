@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import AdminDeviceCard from './AdminDeviceCard.vue';
 import { deviceStatus, deviceTone } from '../utils/deviceDisplay';
+import AdbKeyManager from './AdbKeyManager.vue';
+import { listAdbKeys, type AdbKeyState } from '../api/adbKeys';
 import AdminSettings from './AdminSettings.vue';
 import NetworkDiscoverySettings from './NetworkDiscoverySettings.vue';
 import { loadSystemSettings, type SystemSettings } from '../api/settings';
@@ -42,6 +44,30 @@ const deviceGroups = computed(() => [
 const users = ref<AdminUser[]>([]);
 const systemSettings = ref<SystemSettings | null>(null);
 const showNetworkSettings = ref(false);
+const showAdbKeys = ref(false);
+const adbKeys = ref<AdbKeyState | null>(null);
+const adbKeySummaryError = ref(false);
+const adbKeyCounts = computed(() => {
+  const keys = adbKeys.value?.keys ?? [];
+  const builtin = keys.filter(key => key.builtin).length;
+  return { builtin, imported: keys.length - builtin };
+});
+let adbKeyRevision = 0;
+function updateAdbKeys(value: AdbKeyState): void {
+  ++adbKeyRevision;
+  adbKeys.value = value;
+  adbKeySummaryError.value = false;
+}
+async function refreshAdbKeys(): Promise<void> {
+  const revision = ++adbKeyRevision;
+  try {
+    const value = await listAdbKeys();
+    if (!disposed && revision === adbKeyRevision) updateAdbKeys(value);
+  } catch { if (!disposed && revision === adbKeyRevision) adbKeySummaryError.value = true; }
+}
+function adbKeysApplied(): void {
+  void refreshDevices(true).catch(cause => { error.value = cause instanceof Error ? cause.message : String(cause); });
+}
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 let refreshingDevices = false;
 let disposed = false;
@@ -248,6 +274,8 @@ async function toggleUserActive(user: AdminUser): Promise<void> {
 
 
 function openDeviceSecurity(device: AndroidDevice): void {
+  error.value = '';
+  message.value = '';
   securityDialogDevice.value = device;
   devicePINInputs.value[device.serial] = '';
 }
@@ -271,11 +299,16 @@ async function saveDevicePIN(device: AndroidDevice): Promise<void> {
   error.value = '';
   message.value = '';
   try {
-    await setDevicePIN(deviceID, pin);
+    const result = await setDevicePIN(deviceID, pin);
+    deviceSecurity.value[deviceID] = {
+      deviceId: deviceID,
+      strategyId: deviceSecurity.value[deviceID]?.strategyId || 'auto',
+      autoUnlock: deviceSecurity.value[deviceID]?.autoUnlock || false,
+      pinConfigured: result.pinConfigured,
+    };
     devicePINInputs.value[deviceID] = '';
     message.value = `已保存 ${device.model || device.product || '设备'} 的 PIN`;
-    securityDialogDevice.value = null;
-    await load();
+    // Keep the dialog open so automatic unlock can be enabled immediately.
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '保存设备 PIN 失败';
   } finally {
@@ -410,6 +443,7 @@ function userInitial(user: AdminUser): string {
 
 onMounted(() => {
   void load();
+  void refreshAdbKeys();
   refreshTimer = setInterval(() => {
     if (!document.hidden) void refreshDevices().catch(() => { /* Retry on next tick. */ });
   }, 3000);
@@ -430,35 +464,35 @@ onUnmounted(() => {
         <p class="muted">你好，{{ props.username }}。在这里管理用户、设备授权和系统设置。</p>
       </div>
       <div class="header-actions">
-        <button class="secondary" type="button"  :disabled="showNetworkSettings" @click="showSettings = true">系统设置</button>
+        <button class="secondary" type="button"  :disabled="showNetworkSettings || showAdbKeys || !!securityDialogDevice" @click="showSettings = true">系统设置</button>
         <button class="secondary" type="button" @click="emit('logout')">退出登录</button>
       </div>
     </header>
 
     <section class="panel">
-      <div class="section-title">
-        <div>
-          <h2>设备与用户授权</h2>
-          <p class="muted">查看 ADB 连接状态、扫描设备并管理设备接入。</p>
+      <div class="device-section-header">
+        <h2 class="device-section-title">用户与设备</h2>
+        <div class="device-section-info">
+          <div class="device-section-row">
+            <span v-if="systemSettings?.networkScanCIDR" class="device-summary-text" title="扫描网段及端口">{{ systemSettings.networkScanCIDR }} · {{ systemSettings.networkScanPort }}</span>
+            <span v-else class="muted">{{ systemSettings ? '网络扫描未启用' : '—' }}</span>
+            <button class="secondary compact-config-button" type="button" :disabled="loading || showSettings || showAdbKeys || !!securityDialogDevice" @click="showNetworkSettings = true">扫描配置</button>
+          </div>
+          <div class="device-section-row">
+            <span v-if="adbKeys" class="device-summary-text">系统密钥：{{ adbKeyCounts.builtin }} 个　导入密钥：{{ adbKeyCounts.imported }} 个</span>
+            <span v-else class="muted">{{ adbKeySummaryError ? '密钥读取失败' : '正在读取密钥…' }}</span>
+            <button class="secondary compact-config-button" type="button" :disabled="loading || showSettings || showNetworkSettings || !!securityDialogDevice" @click="showAdbKeys = true">密钥管理</button>
+            <span v-if="adbKeys?.pendingApply" class="tone-warning" role="status">待应用</span>
+          </div>
         </div>
-        <button class="secondary" type="button" @click="scanDevices" :disabled="loading">
-          {{ loading ? '处理中…' : '立即扫描设备' }}
+        <button class="secondary device-scan-button" type="button" @click="scanDevices" :disabled="loading">
+          {{ loading ? '处理中…' : '扫描' }}
         </button>
-      </div>
-
-      <div class="network-discovery-row">
-        <div class="network-discovery-info">
-          <strong>网络设备发现</strong>
-          <span>扫描网段：<b>{{ systemSettings ? (systemSettings.networkScanCIDR || '未配置') : '未读取' }}</b></span>
-          <span>扫描端口：<b>{{ systemSettings?.networkScanPort ?? '—' }}</b></span>
-          <span class="muted">{{ systemSettings ? (systemSettings.networkScanCIDR ? '已配置' : '自动发现未启用') : '配置尚未读取' }}</span>
-        </div>
-        <button class="secondary" type="button" :disabled="loading || showSettings" @click="showNetworkSettings = true">扫描配置</button>
       </div>
 
       <div v-if="!devices.length" class="empty-state">
         <strong>暂未检测到 Android 设备</strong>
-        <span>连接设备并允许 USB 调试后，点击「立即扫描设备」。</span>
+        <span>连接设备并允许 USB 调试后，点击「扫描」。</span>
       </div>
 
       <template v-for="group in deviceGroups" :key="group.ignored ? 'ignored' : 'normal'">
@@ -507,13 +541,13 @@ onUnmounted(() => {
               autocomplete="new-password"
               maxlength="16"
               placeholder="输入 4–16 位数字 PIN"
-              @input="devicePINInputs[securityDialogDevice.serial] = (devicePINInputs[securityDialogDevice.serial] || '').replace(/\\D/g, '').slice(0, 16)"
+              @input="devicePINInputs[securityDialogDevice.serial] = (devicePINInputs[securityDialogDevice.serial] || '').replace(/\D/g, '').slice(0, 16)"
             >
           </label>
           <div class="device-security-actions">
             <button
               type="button"
-              :disabled="securityLoading[securityDialogDevice.serial] || !/^\\d{4,16}$/.test(devicePINInputs[securityDialogDevice.serial] || '')"
+              :disabled="securityLoading[securityDialogDevice.serial] || !/^\d{4,16}$/.test(devicePINInputs[securityDialogDevice.serial] || '')"
               @click="saveDevicePIN(securityDialogDevice)"
             >{{ securityLoading[securityDialogDevice.serial] ? '处理中…' : (deviceSecurity[securityDialogDevice.serial]?.pinConfigured ? '更新 PIN' : '保存 PIN') }}</button>
             <button
@@ -536,6 +570,8 @@ onUnmounted(() => {
               <small>设备锁屏后，服务端按所选策略执行唤醒、PIN 输入和解锁验证。</small>
             </span>
           </label>
+          <p v-if="error" role="alert" style="color: #f87171">{{ error }}</p>
+          <p v-if="message" role="status">{{ message }}</p>
           <p class="security-note">PIN 仅由管理员设置，查询接口不会返回 PIN 明文。请勿在共享或不可信环境中保存设备锁屏 PIN。</p>
           <footer class="security-dialog-footer">
             <button class="secondary" type="button" @click="closeDeviceSecurity">关闭</button>
@@ -705,6 +741,7 @@ onUnmounted(() => {
 
     <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
     <p v-if="message" class="feedback success" role="status">{{ message }}</p>
+    <AdbKeyManager v-if="showAdbKeys" @close="showAdbKeys = false" @changed="updateAdbKeys" @applied="adbKeysApplied" />
     <NetworkDiscoverySettings v-if="showNetworkSettings" @close="showNetworkSettings = false" @saved="networkSettingsSaved" />
     <AdminSettings v-if="showSettings" @close="showSettings = false" @saved="refreshSettings().catch(cause => { error = String(cause) })" />
   </main>
@@ -727,9 +764,14 @@ button:hover:not(:disabled){background:#1d4ed8}
 button:disabled{opacity:.45;cursor:not-allowed}
 .admin-page input:not([type=checkbox]){box-sizing:border-box;width:100%;padding:11px;border:1px solid #3b4658;border-radius:8px;background:#0f131b;color:#fff;outline:none}
 .admin-page input:focus{border-color:#5289f5;box-shadow:0 0 0 3px #2563eb26}
-.network-discovery-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:14px 0;padding:14px;background:#10151e;border:1px solid #303949;border-radius:10px;font-size:13px}
-.network-discovery-info{display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:#dce3ee;min-width:0}
-.network-discovery-info b{font-weight:600;overflow-wrap:anywhere}
+.device-section-header{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:stretch;gap:12px;margin-bottom:14px}
+.device-section-title{display:flex;align-items:center;white-space:nowrap}
+.device-section-info{display:flex;flex-direction:column;justify-content:center;gap:6px;min-width:0}
+.device-section-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;font-size:12px;min-width:0}
+.device-summary-text{color:#9aa5b5;overflow-wrap:anywhere}
+.compact-config-button{padding:5px 9px;font-size:12px;line-height:1.4;white-space:nowrap}
+.device-scan-button{min-width:64px;white-space:nowrap;display:grid;place-items:center}
+@media(max-width:600px){.device-section-header{grid-template-columns:minmax(0,1fr) auto;gap:8px}.device-section-title{grid-column:1;grid-row:1}.device-section-info{grid-column:1;grid-row:2}.device-scan-button{grid-column:2;grid-row:1 / 3}}
 .status-pill{flex:none;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}
 .is-online{background:#123b2b;color:#6ee7a8}
 .is-offline{background:#3a2830;color:#fda4af}

@@ -1,4 +1,4 @@
-import { apiUrl } from '../config/runtime';
+import { request } from './request';
 
 export interface AndroidDevice {
   serial: string;
@@ -31,11 +31,6 @@ export interface DeviceVideoQuality { preferredQuality: string; maxQuality: stri
 export interface UserDeviceList {
   devices: AndroidDevice[];
   defaultDeviceId: string;
-}
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(apiUrl(path), { ...init, credentials: 'same-origin', cache: 'no-store' });
-  if (!response.ok) throw new Error((await response.text()) || `请求失败 (${response.status})`);
-  return response.json() as Promise<T>;
 }
 export function listMyDevices(): Promise<UserDeviceList> { return request<UserDeviceList>('devices'); }
 export function setDefaultDevice(deviceId: string): Promise<{ defaultDeviceId: string }> {

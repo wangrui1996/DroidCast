@@ -75,15 +75,16 @@ func New(adb Shell, pins PINProvider) *Executor {
 }
 
 var (
-	displayOnRE  = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=ON\b`)
-	displayOffRE = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=OFF\b`)
-	wakeRE       = regexp.MustCompile(`(?im)^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing)\b`)
-	lockTrueRE   = regexp.MustCompile(`(?im)^\s*(?:isKeyguardShowing|mIsShowing|mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded|showing)\s*=\s*true\b`)
-	lockFalseRE  = regexp.MustCompile(`(?im)^\s*(?:isKeyguardShowing|mIsShowing|mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded|showing)\s*=\s*false\b`)
-	aodTrueRE    = regexp.MustCompile(`(?im)^\s*mDreamingLockscreen\s*=\s*true\b`)
-	aodFalseRE   = regexp.MustCompile(`(?im)^\s*mDreamingLockscreen\s*=\s*false\b`)
-	secureRE     = regexp.MustCompile(`(?im)^\s*secure\s*=\s*true\b`)
-	sizeRE       = regexp.MustCompile(`(?m)(?:Physical|Override) size:\s*(\d+)x(\d+)`)
+	displayOnRE   = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=ON\b`)
+	displayOffRE  = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=OFF\b`)
+	wakeRE        = regexp.MustCompile(`(?im)^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing)\b`)
+	monitorLockRE = regexp.MustCompile(`(?im)^\s*mIsShowing\s*=\s*(true|false)\b`)
+	lockTrueRE    = regexp.MustCompile(`(?im)^\s*(?:isKeyguardShowing|mIsShowing|mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded|showing)\s*=\s*true\b`)
+	lockFalseRE   = regexp.MustCompile(`(?im)^\s*(?:isKeyguardShowing|mIsShowing|mShowingLockscreen|mKeyguardShowing|showingAndNotOccluded|showing)\s*=\s*false\b`)
+	aodTrueRE     = regexp.MustCompile(`(?im)^\s*mDreamingLockscreen\s*=\s*true\b`)
+	aodFalseRE    = regexp.MustCompile(`(?im)^\s*mDreamingLockscreen\s*=\s*false\b`)
+	secureRE      = regexp.MustCompile(`(?im)^\s*secure\s*=\s*true\b`)
+	sizeRE        = regexp.MustCompile(`(?m)(?:Physical|Override) size:\s*(\d+)x(\d+)`)
 )
 
 func parseWakefulness(s string) wakefulness {
@@ -121,8 +122,14 @@ func parseDisplay(s string) displayState {
 }
 
 func parseLockState(s string) lockState {
-	// Positive Keyguard evidence wins over unrelated false fields printed by
-	// vendor ROMs. MIUI exposes isKeyguardShowing and KeyguardStateMonitor.mIsShowing.
+	// MIUI can keep showingAndNotOccluded=true after unlock. Prefer the
+	// explicit KeyguardStateMonitor state over that derived field.
+	if match := monitorLockRE.FindStringSubmatch(s); len(match) == 2 {
+		if strings.EqualFold(match[1], "true") {
+			return lockLocked
+		}
+		return lockUnlocked
+	}
 	if lockTrueRE.MatchString(s) {
 		return lockLocked
 	}

@@ -95,6 +95,38 @@ func (m *Manager) observeDisplayState(serial string, state displayState) bool {
 	}
 }
 
+// prepareDisplay runs only when starting a new capture, never when an
+// additional viewer joins an existing stream. AOD/PIN handling stays inside
+// the configured unlock strategy. Devices without a configured PIN remain usable.
+func (m *Manager) prepareDisplay(ctx context.Context, serial, deviceID string) {
+	wakeCtx, cancel := context.WithTimeout(ctx, displayCheckTimeout)
+	_, err := m.adb.Shell(wakeCtx, serial, "input", "keyevent", "KEYCODE_WAKEUP")
+	cancel()
+	if err != nil {
+		log.Printf("[device] initial wake failed: serial=%s error=%v", serial, err)
+	}
+	m.tryAutoUnlock(ctx, serial, deviceID)
+}
+
+func (m *Manager) sleepDisplay(ctx context.Context, serial string) error {
+	if serial == "" {
+		return nil
+	}
+	_, err := m.adb.Shell(ctx, serial, "input", "keyevent", "KEYCODE_SLEEP")
+	return err
+}
+
+func (m *Manager) tryAutoUnlock(ctx context.Context, serial, deviceID string) {
+	if m.unlocker == nil || deviceID == "" {
+		return
+	}
+	unlockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := m.unlocker.CheckAndUnlock(unlockCtx, serial, deviceID); err != nil && ctx.Err() == nil {
+		log.Printf("[device] automatic unlock failed: device_id=%s error=%v", deviceID, err)
+	}
+}
+
 // checkDisplayAndWake monitors the selected Scrcpy session. The unlock
 // executor handles Dozing/AOD itself, including the MIUI second POWER press.
 func (m *Manager) checkDisplayAndWake(ctx context.Context, serial string) {
@@ -128,15 +160,7 @@ func (m *Manager) checkDisplayAndWake(ctx context.Context, serial string) {
 	state := parseDisplayState(string(output))
 	if state == displayOn {
 		m.observeDisplayState(serial, state)
-		if m.unlocker != nil && deviceID != "" {
-			// The executor may need to wake from Dozing, activate the normal
-			// MIUI lockscreen, and then enter the PIN. Allow the whole sequence.
-			unlockCtx, unlockCancel := context.WithTimeout(ctx, 30*time.Second)
-			if err := m.unlocker.CheckAndUnlock(unlockCtx, serial, deviceID); err != nil && ctx.Err() == nil {
-				log.Printf("[device] automatic unlock failed: device_id=%s error=%v", deviceID, err)
-			}
-			unlockCancel()
-		}
+		m.tryAutoUnlock(ctx, serial, deviceID)
 		return
 	}
 	if state != displayOff || !m.observeDisplayState(serial, state) {

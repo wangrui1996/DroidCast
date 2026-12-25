@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"remote-control/server/internal/accounts"
 	"remote-control/server/internal/adb"
+	"remote-control/server/internal/adbkeys"
 	"remote-control/server/internal/auth"
 	"remote-control/server/internal/config"
 	"remote-control/server/internal/device"
@@ -28,6 +29,8 @@ import (
 )
 
 type Server struct {
+	adbKeys       *adbkeys.Manager
+	restartADB    func(context.Context) error
 	cfg           config.Config
 	transport     transport.Server
 	deviceManager device.HTTPManager
@@ -38,15 +41,15 @@ type Server struct {
 	mailMu        sync.Mutex
 	lastMail      map[string]time.Time
 
-	videoJoinMu       sync.Mutex
-	pendingVideoJoins map[string]int
+	projectionMu         sync.Mutex
+	projectionAdmissions int
+	projectionDeadline   time.Time
 }
 
 func New(cfg config.Config, t transport.Server, manager device.HTTPManager, runtimeSettings *settings.Manager, accountStore *accounts.Store) *Server {
 	return &Server{
 		cfg: cfg, transport: t, deviceManager: manager, settings: runtimeSettings,
 		sessions: auth.NewManager(), adminToken: cfg.AdminToken, accounts: accountStore, lastMail: make(map[string]time.Time),
-		pendingVideoJoins: make(map[string]int),
 	}
 }
 
@@ -69,6 +72,8 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("/api/device/connect", s.handleDeviceConnect)
 	protected.HandleFunc("/api/device/disconnect", s.handleDeviceDisconnect)
 	admin := http.NewServeMux()
+	admin.HandleFunc("/api/admin/adb/keys", s.handleADBKeys)
+	admin.HandleFunc("/api/admin/adb/keys/", s.handleADBKeyResource)
 	admin.HandleFunc("/api/admin/settings", s.handleAdminSettings)
 	admin.HandleFunc("/api/admin/settings/email/test", s.handleAdminEmailTest)
 	admin.HandleFunc("/api/admin/devices", s.handleAdminDevices)
@@ -82,8 +87,8 @@ func (s *Server) Handler() http.Handler {
 	if s.transport != nil {
 		transportMux := http.NewServeMux()
 		s.transport.Mount(transportMux)
-		mux.Handle("/ws", s.requireDeviceAccess(s.requireSession(transportMux)))
-		mux.Handle("/api/webrtc/", s.requireDeviceAccess(s.requireSession(transportMux)))
+		mux.Handle("/ws", s.projectionTransport(s.requireDeviceAccess(s.requireSession(transportMux))))
+		mux.Handle("/api/webrtc/", s.projectionTransport(s.requireDeviceAccess(s.requireSession(transportMux))))
 	}
 	mux.Handle("/api/", s.requireSession(protected))
 	mux.Handle("/", http.FileServer(http.Dir("./web/dist")))
@@ -612,25 +617,6 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) reserveVideoJoin(deviceID string) (int, func()) {
-	s.videoJoinMu.Lock()
-	if s.pendingVideoJoins == nil {
-		s.pendingVideoJoins = make(map[string]int)
-	}
-	pendingBefore := s.pendingVideoJoins[deviceID]
-	s.pendingVideoJoins[deviceID] = pendingBefore + 1
-	s.videoJoinMu.Unlock()
-	return pendingBefore, func() {
-		s.videoJoinMu.Lock()
-		if s.pendingVideoJoins[deviceID] <= 1 {
-			delete(s.pendingVideoJoins, deviceID)
-		} else {
-			s.pendingVideoJoins[deviceID]--
-		}
-		s.videoJoinMu.Unlock()
-	}
-}
-
 func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", 405)
@@ -672,18 +658,15 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 	// A running Scrcpy session is shared by all viewers. Never restart it just
 	// because another user joins; first enforce that the new viewer is allowed
 	// to see the already-running quality.
-	pendingBefore, releaseJoin := s.reserveVideoJoin(req.Serial)
-	defer releaseJoin()
+	s.projectionMu.Lock()
+	defer s.projectionMu.Unlock()
 	current := s.deviceManager.Status()
-	viewers := 0
-	if counter, ok := s.transport.(interface{ ViewerCount() int }); ok {
-		viewers = counter.ViewerCount()
-	}
-	hasOtherViewers := viewers > 0 || pendingBefore > 0
-	allowReconfigure := current.Connected && current.DeviceID == req.Serial && current.ScrcpyRunning && !hasOtherViewers
+	viewers := s.projectionViewers()
+	hasOtherViewers := viewers > 0 || s.projectionAdmissions > 0
+	allowReconfigure := false
 	if current.Connected && current.DeviceID == req.Serial && current.ScrcpyRunning {
 		// Existing viewers and in-flight joiners keep the current profile.
-		if hasOtherViewers {
+		if hasOtherViewers || !allowReconfigure {
 			if qualityProvider, ok := s.deviceManager.(interface{ ActiveQuality() string }); ok {
 				active := qualityProvider.ActiveQuality()
 				if active != "" && videoquality.Rank(active) > videoquality.Rank(maxQuality) {
@@ -700,15 +683,12 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 		qualityID, _ = videoquality.Min(qualityID, maxQuality)
 	}
 	if current.Connected && current.DeviceID != req.Serial {
-		if sess.Role != "admin" {
-			id, _ := strconv.ParseInt(sess.UserID, 10, 64)
-			if !s.accounts.HasDevice(r.Context(), id, current.DeviceID) {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "another user's device session is active"})
-				return
-			}
+		if hasOtherViewers {
+			writeJSON(w, 409, map[string]string{"error": "another device session is active"})
+			return
 		}
-		if err := s.deviceManager.Disconnect(r.Context()); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		if err := s.stopProjection(r.Context()); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
 	}
@@ -737,6 +717,7 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.projectionDeadline = time.Now().Add(projectionJoinTimeout)
 	snap := s.deviceManager.Status()
 	writeJSON(w, 200, map[string]any{"status": snap.Status, "connected": snap.Connected, "serial": snap.Serial, "deviceId": snap.DeviceID, "scrcpyRunning": snap.ScrcpyRunning, "audioAvailable": snap.AudioAvailable, "devices": snap.Devices, "activeQuality": qualityID})
 }
@@ -755,10 +736,12 @@ func (s *Server) handleDeviceDisconnect(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if err := s.deviceManager.Disconnect(r.Context()); err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
-		return
+	// Transport closure owns subscription removal; this endpoint must not stop other viewers.
+	s.projectionMu.Lock()
+	if s.projectionViewers() == 0 && s.projectionAdmissions == 0 {
+		s.projectionDeadline = time.Now().Add(projectionIdleGrace)
 	}
+	s.projectionMu.Unlock()
 	writeJSON(w, 200, s.deviceManager.Status())
 }
 func (s *Server) handleAdminDevices(w http.ResponseWriter, r *http.Request) {

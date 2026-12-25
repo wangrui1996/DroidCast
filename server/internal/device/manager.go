@@ -183,7 +183,9 @@ func (m *Manager) monitor(ctx context.Context) {
 			ready := m.status == StateReady
 			m.mu.RUnlock()
 			if serial != "" && ready && m.scrcpy != nil && m.scrcpy.Running() {
+				m.connectMu.Lock()
 				m.checkDisplayAndWake(ctx, serial)
+				m.connectMu.Unlock()
 			}
 		}
 	}
@@ -217,7 +219,7 @@ func (m *Manager) updateDevices(ctx context.Context, raw []adb.Device) {
 		} else {
 			m.lastError = "ADB device disconnected"
 		}
-	} else if selected == "" && m.status != StateError {
+	} else if selected == "" && m.status != StateError && m.status != StateConnecting {
 		hasReady, hasUnauthorized := false, false
 		for _, d := range list {
 			if d.State == "device" && m.allowedType(d) {
@@ -455,20 +457,21 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 		m.mu.Unlock()
 		return nil
 	}
+	m.prepareDisplay(ctx, actualSerial, deviceID)
 	log.Printf("[device] starting scrcpy-server: device_id=%s adb_serial=%s", deviceID, actualSerial)
-	if starter, ok := m.scrcpy.(interface {
-		StartWithQuality(context.Context, string, videoquality.Profile) error
-	}); ok {
-		err = starter.StartWithQuality(ctx, actualSerial, profile)
-	} else {
-		err = m.scrcpy.Start(ctx, actualSerial)
-	}
+	err = m.startCapture(ctx, actualSerial, profile)
 	if err != nil {
 		m.mu.Lock()
 		m.selected, m.selectedDeviceID, m.activeQuality = "", "", ""
 		m.status, m.lastError = StateError, err.Error()
 		m.mu.Unlock()
 		log.Printf("[device] scrcpy startup failed: %v", err)
+		// Capture never became ready; no viewer owns the awakened device.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), displayCheckTimeout)
+		if sleepErr := m.sleepDisplay(cleanupCtx, actualSerial); sleepErr != nil {
+			log.Printf("[device] failed startup display cleanup: %v", sleepErr)
+		}
+		cancel()
 		return err
 	}
 	m.mu.Lock()
@@ -476,9 +479,18 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 	m.activeQuality = profile.ID
 	m.mu.Unlock()
 	m.resetDisplayWakeState(actualSerial)
-	m.checkDisplayAndWake(ctx, actualSerial)
+
 	log.Printf("[device] device is ready: device_id=%s serial=%s", deviceID, actualSerial)
 	return nil
+}
+
+func (m *Manager) startCapture(ctx context.Context, serial string, profile videoquality.Profile) error {
+	if starter, ok := m.scrcpy.(interface {
+		StartWithQuality(context.Context, string, videoquality.Profile) error
+	}); ok {
+		return starter.StartWithQuality(ctx, serial, profile)
+	}
+	return m.scrcpy.Start(ctx, serial)
 }
 
 func (m *Manager) allowedType(d adb.Device) bool {
@@ -500,16 +512,11 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	m.mu.Lock()
 	serial := m.selected
 	m.mu.Unlock()
+	var stopErr error
 	if m.scrcpy != nil {
-		if err := m.scrcpy.Stop(); err != nil {
-			return err
-		}
+		stopErr = m.scrcpy.Stop()
 	}
-	if serial != "" && strings.Contains(serial, ":") {
-		if err := m.adb.Disconnect(ctx, serial); err != nil {
-			return err
-		}
-	}
+	sleepErr := m.sleepDisplay(ctx, serial)
 	m.mu.Lock()
 	m.selected = ""
 	m.selectedDeviceID = ""
@@ -523,35 +530,25 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 		}
 	}
 	m.mu.Unlock()
-	m.resetDisplayWakeState("")
 	if serial != "" {
-		log.Printf("[device] device disconnected: serial=%s", serial)
+		log.Printf("[device] projection stopped: serial=%s", serial)
 	}
-	return nil
+	m.resetDisplayWakeState("")
+	return errors.Join(stopErr, sleepErr)
 }
 
 func (m *Manager) Close() error {
-	m.connectMu.Lock()
-	defer m.connectMu.Unlock()
-
 	m.mu.Lock()
 	cancel := m.cancel
 	m.cancel = nil
 	m.started = false
-	m.activeQuality = ""
-	m.selected = ""
-	m.selectedDeviceID = ""
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if m.scrcpy != nil {
-		err := m.scrcpy.Stop()
-		m.resetDisplayWakeState("")
-		return err
-	}
-	m.resetDisplayWakeState("")
-	return nil
+	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	defer done()
+	return m.Disconnect(ctx)
 }
 
 // Scan refreshes the in-memory ADB device snapshot immediately.
@@ -917,6 +914,7 @@ func (m *Manager) verifySamePhysicalDevice(ctx context.Context, usb, tcp adb.Dev
 func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 	m.mu.RLock()
 	deviceID, current := m.selectedDeviceID, m.selected
+	quality := m.activeQuality
 	devices := append([]adb.Device(nil), m.devices...)
 	m.mu.RUnlock()
 	if deviceID == "" {
@@ -946,11 +944,19 @@ func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 		return
 	}
 	log.Printf("[device] switching ADB transport for %s: %s -> %s", deviceID, current, next)
+	profile, err := videoquality.Normalize(quality)
+	if err != nil {
+		profile = videoquality.Default()
+	}
 	if m.scrcpy != nil {
+		m.mu.Lock()
+		m.status = StateConnecting
+		m.mu.Unlock()
 		if err := m.scrcpy.Stop(); err != nil {
 			log.Printf("[device] stop scrcpy before transport switch: %v", err)
 		}
-		if err := m.scrcpy.Start(ctx, next); err != nil {
+		m.prepareDisplay(ctx, next, deviceID)
+		if err := m.startCapture(ctx, next, profile); err != nil {
 			m.mu.Lock()
 			m.status, m.lastError = StateError, err.Error()
 			m.mu.Unlock()
@@ -959,6 +965,7 @@ func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 	}
 	m.mu.Lock()
 	m.selected, m.status, m.lastError = next, StateReady, ""
+	m.activeQuality = profile.ID
 	m.mu.Unlock()
 	m.resetDisplayWakeState(next)
 	m.checkDisplayAndWake(ctx, next)
@@ -1056,4 +1063,43 @@ func (m *Manager) reconnectWirelessDevices(ctx context.Context, current []adb.De
 		}
 		log.Printf("[device] TCP ADB reconnect requested: %s", target.TCPSerial)
 	}
+}
+
+// RestartADB refuses to interrupt a selected Scrcpy session and restores TCP endpoints.
+var ErrADBInUse = errors.New("设备正在使用，不能重启 ADB")
+
+func (m *Manager) RestartADB(ctx context.Context) error {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+	m.mu.RLock()
+	busy := m.selectedDeviceID != ""
+	m.mu.RUnlock()
+	if busy || (m.scrcpy != nil && m.scrcpy.Running()) {
+		return ErrADBInUse
+	}
+	client, ok := m.adb.(interface{ RestartServer(context.Context) error })
+	if !ok {
+		return errors.New("ADB restart unavailable")
+	}
+	list, err := m.adb.Devices(ctx)
+	if err != nil {
+		return err
+	}
+	if err = client.RestartServer(ctx); err != nil {
+		return err
+	}
+	for _, d := range list {
+		if d.ConnectionType == "tcp" {
+			if e := m.adb.Connect(ctx, d.Serial); e != nil {
+				log.Printf("[device] reconnect after ADB restart failed: %v", e)
+			}
+		}
+	}
+	current, err := m.adb.Devices(ctx)
+	if err != nil {
+		return err
+	}
+	m.updateDevices(ctx, current)
+	m.RequestNetworkDiscovery()
+	return nil
 }

@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,7 +39,11 @@ type Client interface {
 	RemoveForward(context.Context, string, string) error
 }
 
-type ExecClient struct{ Path string }
+type ExecClient struct {
+	Path         string
+	VendorKeyDir string
+	lifecycle    sync.RWMutex
+}
 
 func New(path string) *ExecClient { return &ExecClient{Path: path} }
 
@@ -45,10 +51,19 @@ func New(path string) *ExecClient { return &ExecClient{Path: path} }
 func (c *ExecClient) ExecutablePath() string { return c.Path }
 
 func (c *ExecClient) command(ctx context.Context, args ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, c.Path, args...)
+	cmd := exec.CommandContext(ctx, c.Path, args...)
+	if c.VendorKeyDir != "" {
+		cmd.Env = append(os.Environ(), "ADB_VENDOR_KEYS="+c.VendorKeyDir)
+	}
+	return cmd
 }
 
 func (c *ExecClient) run(ctx context.Context, args ...string) ([]byte, error) {
+	c.lifecycle.RLock()
+	defer c.lifecycle.RUnlock()
+	return c.runUnlocked(ctx, args...)
+}
+func (c *ExecClient) runUnlocked(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := c.command(ctx, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -203,4 +218,14 @@ func WaitForDevice(ctx context.Context, c Client, serial string, timeout time.Du
 		case <-ticker.C:
 		}
 	}
+}
+
+func (c *ExecClient) RestartServer(ctx context.Context) error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if _, err := c.runUnlocked(ctx, "kill-server"); err != nil {
+		return err
+	}
+	_, err := c.runUnlocked(ctx, "start-server")
+	return err
 }

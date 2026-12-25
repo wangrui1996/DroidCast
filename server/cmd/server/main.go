@@ -13,6 +13,7 @@ import (
 
 	"remote-control/server/internal/accounts"
 	"remote-control/server/internal/adb"
+	"remote-control/server/internal/adbkeys"
 	"remote-control/server/internal/api"
 	"remote-control/server/internal/config"
 	"remote-control/server/internal/device"
@@ -56,9 +57,23 @@ func main() {
 		return scrcpyAdapter.SendControl(ctx, ev)
 	})
 
+	keys, err := adbkeys.Open(cfg.DatabasePath)
+	if err != nil {
+		log.Fatalf("open ADB key manager: %v", err)
+	}
+	defer keys.Close()
 	adbClient := adb.New(cfg.ADBPath)
+	adbClient.VendorKeyDir = keys.Dir()
+	// Ensure an already-running local daemon also receives the managed key directory.
+	adbCtx, adbCancel := context.WithTimeout(ctx, 15*time.Second)
+	err = adbClient.RestartServer(adbCtx)
+	adbCancel()
+	if err != nil {
+		log.Fatalf("initialize managed ADB server: %v", err)
+	}
 	scrcpyAdapter = scrcpy.New(adbClient, cfg.ScrcpyVersion, cfg.ScrcpyServerPath)
 	scrcpyAdapter.SetVideoPublisher(t.PublishVideo)
+	scrcpyAdapter.SetVideoLifecycle(t.ResetVideoCache, t.WaitVideoReady)
 	scrcpyAdapter.SetAudioPublisher(t.PublishAudio)
 	devices := device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
 	devices.SetAutoUnlockProvider(accountStore)
@@ -98,14 +113,16 @@ func main() {
 	}
 
 	app := api.New(cfg, t, devices, runtimeSettings, accountStore)
+	app.SetADBKeys(keys, devices.RestartADB)
+	go app.RunProjectionLifecycle(ctx)
 	srv := &http.Server{Addr: cfg.Addr, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
-		_ = devices.Close()
 		_ = t.Close()
+		_ = devices.Close()
 	}()
 	log.Printf("remote framework listening on %s (transport=%s, origin_check=%t, adb=%s)", cfg.Addr, initial.VideoTransport, initial.OriginCheckEnabled, cfg.ADBPath)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

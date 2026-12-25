@@ -19,6 +19,7 @@ type VideoPacket struct {
 	Data     []byte
 	PTS      time.Duration
 	KeyFrame bool
+	Config   bool // Scrcpy codec configuration packet (internal only)
 	Codec    string
 }
 
@@ -47,6 +48,10 @@ type Server interface {
 	PublishVideo(context.Context, VideoPacket) error
 	PublishAudio(context.Context, AudioPacket) error
 	Close() error
+	ViewerCount() int
+	ResetVideoCache()
+	DropSubscribers()
+	WaitVideoReady(context.Context) error
 }
 
 // MarshalVideoPacket defines the binary WebSocket envelope used by the browser.
