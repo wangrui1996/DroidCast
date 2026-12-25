@@ -311,7 +311,7 @@ func (m *Manager) Status() Snapshot {
 		DeviceID:      m.selectedDeviceID,
 		ScrcpyRunning: m.scrcpy != nil && m.scrcpy.Running(),
 		Error:         m.lastError,
-		Devices:       append([]adb.Device(nil), m.devices...),
+		Devices:       append([]adb.Device{}, m.devices...),
 	}
 	if audio, ok := m.scrcpy.(interface{ AudioAvailable() bool }); ok {
 		result.AudioAvailable = audio.AudioAvailable()
