@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"sort"
 	"strings"
 	"time"
 
@@ -65,6 +66,7 @@ func Open(path string) (*Store, error) {
 		`CREATE TABLE IF NOT EXISTS user_device_quality_limits (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device_id TEXT NOT NULL, max_quality TEXT NOT NULL DEFAULT '1080p', updated_at TEXT NOT NULL, PRIMARY KEY(user_id, device_id))`,
 		`CREATE TABLE IF NOT EXISTS user_device_quality_preferences (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device_id TEXT NOT NULL, preferred_quality TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(user_id, device_id))`,
 		`CREATE TABLE IF NOT EXISTS wireless_devices (tcp_serial TEXT PRIMARY KEY, usb_serial TEXT NOT NULL, android_serial TEXT NOT NULL DEFAULT '', ip_address TEXT NOT NULL, port INTEGER NOT NULL, created_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS device_preferences (device_id TEXT PRIMARY KEY, ignored INTEGER NOT NULL DEFAULT 0 CHECK(ignored IN (0,1)))`,
 		`CREATE TABLE IF NOT EXISTS device_security (device_id TEXT PRIMARY KEY, pin TEXT NOT NULL DEFAULT '', auto_unlock INTEGER NOT NULL DEFAULT 0, unlock_strategy TEXT NOT NULL DEFAULT 'auto', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 	} {
 		if _, err = db.Exec(q); err != nil {
@@ -494,19 +496,7 @@ func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error 
 		if oldID == d.AndroidSerial {
 			continue
 		}
-		_, err = tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO user_devices(user_id, device_id, created_at)
-			SELECT user_id, ?, created_at FROM user_devices WHERE device_id=?`,
-			d.AndroidSerial, oldID)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM user_devices WHERE device_id=?`, oldID)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE users SET default_device_id=? WHERE default_device_id=?`, d.AndroidSerial, oldID)
-		if err != nil {
+		if err := migrateDeviceID(ctx, tx, oldID, d.AndroidSerial); err != nil {
 			return err
 		}
 	}
@@ -545,20 +535,18 @@ func (s *Store) MigrateDeviceIDs(ctx context.Context, aliases map[string]string)
 	}
 	defer tx.Rollback()
 
-	for oldID, newID := range aliases {
+	keys := make([]string, 0, len(aliases))
+	for oldID := range aliases {
+		keys = append(keys, oldID)
+	}
+	sort.Strings(keys)
+	for _, oldID := range keys {
+		newID := aliases[oldID]
 		oldID, newID = strings.TrimSpace(oldID), strings.TrimSpace(newID)
 		if oldID == "" || newID == "" || oldID == newID {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO user_devices(user_id, device_id, created_at)
-			SELECT user_id, ?, created_at FROM user_devices WHERE device_id=?`, newID, oldID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM user_devices WHERE device_id=?`, oldID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET default_device_id=? WHERE default_device_id=?`, newID, oldID); err != nil {
+		if err := migrateDeviceID(ctx, tx, oldID, newID); err != nil {
 			return err
 		}
 	}

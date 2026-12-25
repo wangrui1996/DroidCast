@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import AdminDeviceCard from './AdminDeviceCard.vue';
+import { deviceStatus, deviceTone } from '../utils/deviceDisplay';
 import AdminSettings from './AdminSettings.vue';
+import NetworkDiscoverySettings from './NetworkDiscoverySettings.vue';
+import { loadSystemSettings, type SystemSettings } from '../api/settings';
 import {
+  setDeviceIgnored,
+  type AdminDevice,
   createUser,
   enableTCPADB,
   listAdminDevices,
@@ -27,9 +33,30 @@ import {
 const props = defineProps<{ username: string }>();
 const emit = defineEmits<{ logout: []; select: [serial: string] }>();
 
-const devices = ref<AndroidDevice[]>([]);
+const devices = ref<AdminDevice[]>([]);
+const ignoredExpanded = ref(false);
+const deviceGroups = computed(() => [
+  { ignored: false, devices: devices.value.filter(device => !device.ignored) },
+  { ignored: true, devices: devices.value.filter(device => device.ignored) },
+]);
 const users = ref<AdminUser[]>([]);
-const tcpPort = ref(5555);
+const systemSettings = ref<SystemSettings | null>(null);
+const showNetworkSettings = ref(false);
+let refreshTimer: ReturnType<typeof setInterval> | undefined;
+let refreshingDevices = false;
+let disposed = false;
+let deviceRevision = 0;
+
+async function refreshSettings(): Promise<void> {
+  systemSettings.value = await loadSystemSettings();
+}
+
+function networkSettingsSaved(value: SystemSettings): void {
+  systemSettings.value = value;
+  message.value = '网络扫描配置已保存';
+  showNetworkSettings.value = false;
+}
+
 const selected = ref<Record<number, string[]>>({});
 const email = ref('');
 const username = ref('');
@@ -70,11 +97,12 @@ const filteredUsers = computed(() => {
 });
 
 async function load(): Promise<void> {
+  ++deviceRevision;
   loading.value = true;
   error.value = '';
   try {
     const [nextDevices, nextUsers, strategyResult] = await Promise.all([
-      listAdminDevices(), listUsers(), listUnlockStrategies(),
+      listAdminDevices(), listUsers(), listUnlockStrategies(), refreshSettings(),
     ]);
     devices.value = nextDevices;
     users.value = nextUsers;
@@ -96,14 +124,59 @@ async function load(): Promise<void> {
   }
 }
 
+// Refresh only device data; never overwrite unsaved user authorization edits.
+async function refreshDevices(force = false): Promise<void> {
+  if (!force && (refreshingDevices || loading.value || securityDialogDevice.value || Object.values(securityLoading.value).some(Boolean))) return;
+  const revision = ++deviceRevision;
+  refreshingDevices = true;
+  try {
+    const next = await listAdminDevices();
+    const missing = next.filter(device => device.identityVerified && !deviceSecurity.value[device.serial]);
+    const entries = await Promise.allSettled(missing.map(async device =>
+      [device.serial, await getDeviceSecurity(device.serial)] as const,
+    ));
+    if (disposed || revision !== deviceRevision || (!force && loading.value)) return;
+    devices.value = next;
+    for (const entry of entries) {
+      if (entry.status === 'fulfilled' && !deviceSecurity.value[entry.value[0]]) {
+        deviceSecurity.value[entry.value[0]] = entry.value[1];
+      }
+    }
+  } finally {
+    refreshingDevices = false;
+  }
+}
+
+async function toggleDeviceIgnored(device: AdminDevice): Promise<void> {
+  if (loading.value) return;
+  loading.value = true;
+  ++deviceRevision; // Invalidate any device refresh started before the write.
+  error.value = '';
+  message.value = '';
+  try {
+    const result = await setDeviceIgnored(device.serial, !device.ignored);
+    if (disposed) return;
+    devices.value = devices.value.map(item => item.serial === result.deviceId
+      ? { ...item, ignored: result.ignored } : item);
+    message.value = result.ignored ? '设备已移入已忽略区域' : '已取消忽略设备';
+    if (!devices.value.some(item => item.ignored)) ignoredExpanded.value = false;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '保存设备展示配置失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
 async function scanDevices(): Promise<void> {
+  if (loading.value) return;
   loading.value = true;
   error.value = '';
   message.value = '';
   try {
     await scanAdminDevices();
-    await load();
-    message.value = '设备扫描完成';
+    await refreshDevices(true);
+    message.value = systemSettings.value?.networkScanCIDR
+      ? '已刷新设备列表，并请求网络扫描' : '设备列表已刷新';
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '扫描设备失败';
   } finally {
@@ -119,7 +192,8 @@ async function enableTCP(device: AndroidDevice): Promise<void> {
     if (!device.usbSerial || device.connectionType !== 'usb' || !['device', 'identity_unverified'].includes(device.state)) {
       throw new Error('只有已授权且在线的 USB 连接才能启用 TCP ADB');
     }
-    const result = await enableTCPADB(device.usbSerial, tcpPort.value);
+    if (!systemSettings.value) throw new Error('尚未读取扫描端口配置');
+    const result = await enableTCPADB(device.usbSerial, systemSettings.value.networkScanPort);
     message.value = `已启用无线 ADB：${result.tcpSerial}，后端将自动重连`;
     await load();
   } catch (cause) {
@@ -330,48 +404,21 @@ function toggleUserDevices(userId: number): void {
     : [...expandedUsers.value, userId];
 }
 
-function deviceStatus(device: AndroidDevice): string {
-  if (device.state === 'device') return '在线';
-  if (device.state === 'unauthorized') return '待授权';
-  if (device.state === 'identity_mismatch') return '身份不匹配';
-  if (device.state === 'identity_unverified') return '身份待验证';
-  return '离线';
-}
-
-function deviceTone(device: AndroidDevice): string {
-  if (device.state === 'device') return 'is-online';
-  if (device.state === 'unauthorized' || device.state === 'identity_mismatch' || device.state === 'identity_unverified') return 'is-warning';
-  return 'is-offline';
-}
-
-function usbStatus(device: AndroidDevice): string {
-  if (!device.usbSerial) return '未连接';
-  if (device.usbState === 'device') return device.connectionType === 'usb' ? '已连接 · 当前使用' : '已连接 · 备用';
-  if (device.usbState === 'unauthorized') return '已连接 · 待授权';
-  if (device.usbState === 'identity_mismatch') return '身份不匹配';
-  return '未连接';
-}
-
-function tcpStatus(device: AndroidDevice): string {
-  if (!device.tcpSerial) return '未配置';
-  if (device.tcpState === 'device') return device.connectionType === 'tcp' ? '已连接 · 当前使用' : '已连接 · 备用';
-  if (device.tcpState === 'unauthorized') return '已连接 · 待授权';
-  if (device.tcpState === 'identity_mismatch') return '身份不匹配';
-  if (device.connectionType === 'tcp' && device.state === 'device') return '已连接 · 当前使用';
-  return '未连接';
-}
-
-function connectionTone(status: string): string {
-  if (status.includes('当前使用') || status.includes('备用')) return 'tone-online';
-  if (status.includes('待授权') || status.includes('身份')) return 'tone-warning';
-  return 'tone-muted';
-}
-
 function userInitial(user: AdminUser): string {
   return (user.username || user.email || 'U').trim().charAt(0).toUpperCase();
 }
 
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  refreshTimer = setInterval(() => {
+    if (!document.hidden) void refreshDevices().catch(() => { /* Retry on next tick. */ });
+  }, 3000);
+});
+onUnmounted(() => {
+  disposed = true;
+  ++deviceRevision;
+  if (refreshTimer !== undefined) clearInterval(refreshTimer);
+});
 </script>
 
 <template>
@@ -383,7 +430,7 @@ onMounted(() => void load());
         <p class="muted">你好，{{ props.username }}。在这里管理用户、设备授权和系统设置。</p>
       </div>
       <div class="header-actions">
-        <button class="secondary" type="button" @click="showSettings = true">系统设置</button>
+        <button class="secondary" type="button"  :disabled="showNetworkSettings" @click="showSettings = true">系统设置</button>
         <button class="secondary" type="button" @click="emit('logout')">退出登录</button>
       </div>
     </header>
@@ -399,9 +446,14 @@ onMounted(() => void load());
         </button>
       </div>
 
-      <div class="tcp-port-row">
-        <label>TCP ADB 端口 <input v-model.number="tcpPort" type="number" min="1" max="65535"></label>
-        <span class="muted">首次接入请先通过 USB 连接手机并允许 USB 调试。</span>
+      <div class="network-discovery-row">
+        <div class="network-discovery-info">
+          <strong>网络设备发现</strong>
+          <span>扫描网段：<b>{{ systemSettings ? (systemSettings.networkScanCIDR || '未配置') : '未读取' }}</b></span>
+          <span>扫描端口：<b>{{ systemSettings?.networkScanPort ?? '—' }}</b></span>
+          <span class="muted">{{ systemSettings ? (systemSettings.networkScanCIDR ? '已配置' : '自动发现未启用') : '配置尚未读取' }}</span>
+        </div>
+        <button class="secondary" type="button" :disabled="loading || showSettings" @click="showNetworkSettings = true">扫描配置</button>
       </div>
 
       <div v-if="!devices.length" class="empty-state">
@@ -409,74 +461,20 @@ onMounted(() => void load());
         <span>连接设备并允许 USB 调试后，点击「立即扫描设备」。</span>
       </div>
 
-      <article v-for="device in devices" :key="device.serial" class="device-card">
-        <div class="device-card-header">
-          <span class="status-pill device-status" :class="deviceTone(device)">{{ deviceStatus(device) }}</span>
-          <div class="device-heading">
-            <strong>{{ device.model || device.product || 'Android 设备' }}</strong>
-            <span class="device-id">设备 ID：{{ device.identityVerified ? device.serial : '尚未验证' }}</span>
+      <template v-for="group in deviceGroups" :key="group.ignored ? 'ignored' : 'normal'">
+        <section v-if="!group.ignored || group.devices.length" :class="{ 'ignored-section': group.ignored }">
+          <button v-if="group.ignored" class="secondary ignored-toggle" type="button" :aria-expanded="ignoredExpanded" @click="ignoredExpanded = !ignoredExpanded">
+            <span>已忽略设备（{{ group.devices.length }}）</span>
+            <span>{{ ignoredExpanded ? '收起 ▴' : '展开 ▾' }}</span>
+          </button>
+          <div v-show="!group.ignored || ignoredExpanded">
+            <AdminDeviceCard v-for="device in group.devices" :key="device.serial"
+              :device="device" :security="deviceSecurity[device.serial]" :unlock-strategies="unlockStrategies"
+              :loading="loading" :tcp-configured="!!systemSettings"
+              @security="openDeviceSecurity" @select="emit('select', $event)" @enable-tcp="enableTCP" @toggle-ignore="toggleDeviceIgnored" />
           </div>
-          <div class="device-card-actions">
-            <button
-              v-if="device.identityVerified"
-              class="secondary"
-              type="button"
-              @click="openDeviceSecurity(device)"
-            >设置 PIN</button>
-            <button class="primary-action" type="button" :disabled="device.state !== 'device'" @click="emit('select', device.serial)">
-              进入设备
-            </button>
-          </div>
-        </div>
-
-        <div class="connection-section">
-          <h3>连接状态</h3>
-          <div class="connection-row">
-            <span class="connection-name"><span class="connection-icon">USB</span>USB</span>
-            <span class="connection-value" :class="connectionTone(usbStatus(device))">{{ usbStatus(device) }}</span>
-          </div>
-          <div class="connection-row">
-            <span class="connection-name"><span class="connection-icon tcp">TCP</span>TCP ADB</span>
-            <span class="connection-value" :class="connectionTone(tcpStatus(device))">{{ tcpStatus(device) }}</span>
-          </div>
-          <p v-if="device.tcpSerial" class="connection-address">TCP 地址：{{ device.tcpSerial }}</p>
-          <button
-            v-if="device.usbSerial && !device.tcpSerial && device.connectionType === 'usb' && ['device', 'identity_unverified'].includes(device.state)"
-            class="secondary enable-tcp-button"
-            type="button"
-            :disabled="loading"
-            @click="enableTCP(device)"
-          >启用 TCP ADB</button>
-        </div>
-
-        <div class="connection-section device-security">
-          <h3>设备安全</h3>
-          <template v-if="device.identityVerified">
-            <div class="connection-row">
-              <span class="connection-name">锁屏 PIN</span>
-              <span class="security-value" :class="deviceSecurity[device.serial]?.pinConfigured ? 'security-enabled' : 'security-disabled'">
-                {{ deviceSecurity[device.serial]?.pinConfigured ? '已设置' : '未设置' }}
-              </span>
-            </div>
-            <div class="connection-row">
-              <span class="connection-name">自动解锁</span>
-              <span class="security-value" :class="deviceSecurity[device.serial]?.autoUnlock ? 'security-enabled' : 'security-disabled'">
-                {{ deviceSecurity[device.serial]?.autoUnlock ? '已启用' : '已关闭' }}
-              </span>
-            </div>
-            <div class="connection-row">
-              <span class="connection-name">解锁策略</span>
-              <span class="connection-value">
-                {{ unlockStrategies.find(item => item.id === (deviceSecurity[device.serial]?.strategyId || 'auto'))?.name || '通用策略' }}
-              </span>
-            </div>
-          </template>
-          <div v-else class="connection-row">
-            <span class="connection-name">锁屏 PIN / 自动解锁</span>
-            <span class="connection-value tone-muted">设备身份尚未验证</span>
-          </div>
-        </div>
-      </article>
+        </section>
+      </template>
     </section>
 
     <Teleport to="body">
@@ -707,7 +705,8 @@ onMounted(() => void load());
 
     <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
     <p v-if="message" class="feedback success" role="status">{{ message }}</p>
-    <AdminSettings v-if="showSettings" @close="showSettings = false" @saved="load" />
+    <NetworkDiscoverySettings v-if="showNetworkSettings" @close="showNetworkSettings = false" @saved="networkSettingsSaved" />
+    <AdminSettings v-if="showSettings" @close="showSettings = false" @saved="refreshSettings().catch(cause => { error = String(cause) })" />
   </main>
 </template>
 
@@ -728,29 +727,16 @@ button:hover:not(:disabled){background:#1d4ed8}
 button:disabled{opacity:.45;cursor:not-allowed}
 .admin-page input:not([type=checkbox]){box-sizing:border-box;width:100%;padding:11px;border:1px solid #3b4658;border-radius:8px;background:#0f131b;color:#fff;outline:none}
 .admin-page input:focus{border-color:#5289f5;box-shadow:0 0 0 3px #2563eb26}
-.tcp-port-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:14px 0;color:#dce3ee;font-size:13px}
-.tcp-port-row input{width:100px!important;margin-left:8px}
-.device-card{padding:17px 18px;margin-top:14px;background:#10151e;border:1px solid #303949;border-radius:12px}
-.device-card-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.device-heading{display:flex;flex-direction:column;gap:5px;min-width:0}
-.device-heading strong{font-size:16px}
-.device-id{font-size:12px;color:#9aa5b5;overflow-wrap:anywhere}
+.network-discovery-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:14px 0;padding:14px;background:#10151e;border:1px solid #303949;border-radius:10px;font-size:13px}
+.network-discovery-info{display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:#dce3ee;min-width:0}
+.network-discovery-info b{font-weight:600;overflow-wrap:anywhere}
 .status-pill{flex:none;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}
 .is-online{background:#123b2b;color:#6ee7a8}
 .is-offline{background:#3a2830;color:#fda4af}
 .is-warning{background:#49391d;color:#fbbf24}
-.connection-section{margin-top:16px;padding-top:13px;border-top:1px solid #283140}
-.connection-section h3{font-size:12px;font-weight:600;color:#9aa5b5;margin:0 0 9px}
-.connection-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;font-size:13px}
-.connection-name{display:flex;align-items:center;gap:9px;color:#dce3ee}
-.connection-icon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:22px;border-radius:5px;background:#273342;color:#cbd5e1;font-size:10px;font-weight:700}
-.connection-icon.tcp{background:#17334a;color:#7dd3fc}
-.connection-value{font-size:12px;text-align:right}
 .tone-online{color:#6ee7a8}
 .tone-warning{color:#fbbf24}
 .tone-muted{color:#8d99aa}
-.connection-address{margin:5px 0 0 39px;color:#8d99aa;font-size:11px;overflow-wrap:anywhere}
-.device-card-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .empty-state{display:grid;gap:6px;justify-items:center;padding:28px 16px;margin-top:16px;border:1px dashed #354154;border-radius:10px;color:#9aa5b5;text-align:center;font-size:12px}
 .empty-state strong{color:#e5eaf2;font-size:14px}
 .user-management-heading{align-items:flex-start}
@@ -811,7 +797,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .success{color:#86efac;background:#153426;border:1px solid #24583d}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(max-width:720px){.create-fields{grid-template-columns:1fr}.user-list-toolbar{align-items:stretch;flex-direction:column}.user-search{width:100%}}
-@media(max-width:600px){.quality-limit-row{align-items:stretch;flex-direction:column}.quality-limit-row select{max-width:none}.admin-page{padding:16px}.page-header{flex-direction:column}.header-actions{width:100%}.header-actions button{flex:1}.panel{padding:16px}.device-card{padding:14px}.user-stats{gap:7px}.stat-card{padding:10px}.stat-value{font-size:20px}.user-card{padding:13px}.user-card-footer{align-items:flex-start}.authorization-heading{flex-direction:column}.selection-count{white-space:normal}.device-options{grid-template-columns:1fr}.save-row{align-items:flex-start;flex-direction:column}.save-row .muted{max-width:none}.save-row button{width:100%}}
+@media(max-width:600px){.quality-limit-row{align-items:stretch;flex-direction:column}.quality-limit-row select{max-width:none}.admin-page{padding:16px}.page-header{flex-direction:column}.header-actions{width:100%}.header-actions button{flex:1}.panel{padding:16px}.user-stats{gap:7px}.stat-card{padding:10px}.stat-value{font-size:20px}.user-card{padding:13px}.user-card-footer{align-items:flex-start}.authorization-heading{flex-direction:column}.selection-count{white-space:normal}.device-options{grid-template-columns:1fr}.save-row{align-items:flex-start;flex-direction:column}.save-row .muted{max-width:none}.save-row button{width:100%}}
 
 .device-security{margin-top:14px;border-top:1px solid #283140;padding-top:13px}
 .device-security-summary{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -836,10 +822,6 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .device-strategy-field select{width:100%;min-height:42px;padding:10px 12px;border:1px solid #3b4658;border-radius:9px;background:#151a23;color:inherit;font:inherit}
 .device-strategy-field small{color:#9aa5b5;font-size:12px;line-height:1.5}
 
-.device-card-header{display:grid;grid-template-columns:68px minmax(0,1fr) auto;align-items:center;gap:13px}
-.device-status{grid-row:1;display:flex;min-height:52px;align-items:center;justify-content:center;text-align:center;white-space:nowrap}
-.device-card-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:0}
-.device-card-actions button{white-space:nowrap}
 .primary-action{background:#2563eb}
 .enable-tcp-button{margin-top:8px}
 .device-security{margin-top:14px;border-top:1px solid #283140;padding-top:13px}
@@ -855,15 +837,12 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .dialog-close{width:34px;height:34px;padding:0;background:#303949;color:#dce3ee;font-size:23px;line-height:1}
 .security-dialog-footer{display:flex;justify-content:flex-end;padding-top:4px;border-top:1px solid #303949}
 @media(max-width:600px){
- .device-card-header{grid-template-columns:54px minmax(0,1fr);gap:10px}
- .device-status{grid-column:1;grid-row:1;min-height:54px;white-space:normal;padding:4px}
- .device-heading{grid-column:2;grid-row:1}
- .device-card-actions{grid-column:1/-1;justify-content:flex-end}
- .device-card-actions button{flex:1}
  .device-security-summary{display:grid;gap:9px}
  .security-dialog{padding:17px}
 }
 
+.ignored-section{margin-top:18px;border-top:1px solid #303949;padding-top:14px}
+.ignored-toggle{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;text-align:left}
 </style>
 <style scoped>
 .security-value {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"remote-control/server/internal/adb"
 )
 
 type Store struct {
@@ -46,6 +47,7 @@ func (s *Store) Load(ctx context.Context) (Settings, error) {
 	err := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key='runtime'`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		v := Default()
+		v.NetworkScanCIDR = adb.DefaultDiscoveryCIDR()
 		if err := s.Save(ctx, v); err != nil {
 			return Settings{}, err
 		}
@@ -64,6 +66,13 @@ func (s *Store) Load(ctx context.Context) (Settings, error) {
 		// administrator to enter the SMTP password again.
 		if err := s.decryptPassword(&v); err != nil {
 			v.SMTPPassword = ""
+		}
+	}
+	if v.NetworkScanPort == 0 {
+		v.NetworkScanPort = adb.DefaultDiscoveryPort
+		v.NetworkScanCIDR = adb.DefaultDiscoveryCIDR()
+		if err := s.Save(ctx, v); err != nil {
+			return Settings{}, err
 		}
 	}
 	if err := v.Validate(); err != nil {

@@ -23,6 +23,7 @@ type Scrcpy interface {
 }
 
 type Manager struct {
+	discovery       discoveryState
 	adb             adb.Client
 	scrcpy          Scrcpy
 	unlocker        *deviceunlock.Executor
@@ -134,6 +135,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	go m.monitor(monitorCtx)
+	if m.discovery.config != nil && m.mode != "usb" {
+		go m.runDiscovery(monitorCtx)
+	}
 	return nil
 }
 

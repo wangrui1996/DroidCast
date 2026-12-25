@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	"remote-control/server/internal/adb"
 	"remote-control/server/internal/videoquality"
 )
 
@@ -16,6 +17,8 @@ const (
 )
 
 type Settings struct {
+	NetworkScanCIDR               string    `json:"networkScanCIDR"`
+	NetworkScanPort               int       `json:"networkScanPort"`
 	OriginCheckEnabled            bool      `json:"originCheckEnabled"`
 	AllowedOrigins                []string  `json:"allowedOrigins"`
 	VideoTransport                Transport `json:"videoTransport"`
@@ -31,10 +34,18 @@ type Settings struct {
 }
 
 func Default() Settings {
-	return Settings{OriginCheckEnabled: true, AllowedOrigins: []string{}, VideoTransport: WebSocket, RegistrationEnabled: true, RegistrationEmailVerification: true, SMTPPort: 587, DefaultVideoQuality: "720p"}
+	return Settings{NetworkScanPort: adb.DefaultDiscoveryPort, OriginCheckEnabled: true, AllowedOrigins: []string{}, VideoTransport: WebSocket, RegistrationEnabled: true, RegistrationEmailVerification: true, SMTPPort: 587, DefaultVideoQuality: "720p"}
 }
 
 func (s Settings) Validate() error {
+	if s.NetworkScanPort < 1 || s.NetworkScanPort > 65535 {
+		return errors.New("networkScanPort must be between 1 and 65535")
+	}
+	if s.NetworkScanCIDR != "" {
+		if _, err := adb.DiscoveryPrefix(s.NetworkScanCIDR); err != nil {
+			return err
+		}
+	}
 	if s.SMTPPort < 1 || s.SMTPPort > 65535 {
 		return errors.New("smtpPort must be between 1 and 65535")
 	}

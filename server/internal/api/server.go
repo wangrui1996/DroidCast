@@ -75,7 +75,7 @@ func (s *Server) Handler() http.Handler {
 	admin.HandleFunc("/api/admin/unlock-strategies", s.handleAdminUnlockStrategies)
 	admin.HandleFunc("/api/admin/devices/scan", s.handleAdminDeviceScan)
 	admin.HandleFunc("/api/admin/devices/tcp/enable", s.handleAdminEnableTCP)
-	admin.HandleFunc("/api/admin/devices/", s.handleAdminDeviceSecurity)
+	admin.HandleFunc("/api/admin/devices/", s.handleAdminDeviceResource)
 	admin.HandleFunc("/api/admin/users", s.handleAdminUsers)
 	admin.HandleFunc("/api/admin/users/", s.handleAdminUserDevices)
 	mux.Handle("/api/admin/", s.requireAdmin(admin))
@@ -766,11 +766,7 @@ func (s *Server) handleAdminDevices(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
-	writeJSON(w, 200, s.deviceManager.Status().Devices)
+	s.writeAdminDevices(w, r)
 }
 
 // handleAdminDeviceSecurity manages per-device PIN settings. PIN values are
@@ -784,19 +780,8 @@ func (s *Server) handleAdminUnlockStrategies(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"strategies": deviceunlock.AvailableStrategies()})
 }
 
-func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Request, deviceID string, parts []string) {
 	w.Header().Set("Cache-Control", "no-store")
-	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/admin/devices/"), "/"), "/")
-	if len(parts) < 2 || len(parts) > 3 || parts[1] != "security" {
-		http.NotFound(w, r)
-		return
-	}
-
-	deviceID := strings.TrimSpace(parts[0])
-	if deviceID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid device id"})
-		return
-	}
 
 	// PINs are bound to verified physical Android identities, not transient
 	// USB/TCP ADB endpoint names.
@@ -906,11 +891,11 @@ func (s *Server) handleAdminDeviceScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
+
+	if discovery, ok := s.deviceManager.(interface{ RequestNetworkDiscovery() }); ok {
+		discovery.RequestNetworkDiscovery()
 	}
-	writeJSON(w, http.StatusOK, s.deviceManager.Status().Devices)
+	s.writeAdminDevices(w, r)
 }
 
 func (s *Server) handleAdminEnableTCP(w http.ResponseWriter, r *http.Request) {
@@ -1144,6 +1129,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 
 func publicSettings(v settings.Settings) map[string]any {
 	return map[string]any{
+		"networkScanCIDR": v.NetworkScanCIDR, "networkScanPort": v.NetworkScanPort,
 		"originCheckEnabled": v.OriginCheckEnabled, "allowedOrigins": v.AllowedOrigins, "videoTransport": v.VideoTransport, "defaultVideoQuality": v.DefaultVideoQuality,
 		"registrationEnabled": v.RegistrationEnabled, "registrationEmailVerification": v.RegistrationEmailVerification,
 		"smtpHost": v.SMTPHost, "smtpTLSServerName": v.SMTPTLSServerName, "smtpPort": v.SMTPPort,

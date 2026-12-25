@@ -1,6 +1,8 @@
 import { apiUrl } from '../config/runtime';
 
 export interface SystemSettings {
+  networkScanCIDR: string;
+  networkScanPort: number;
   originCheckEnabled: boolean;
   allowedOrigins: string[];
   videoTransport: 'websocket' | 'webrtc';
@@ -44,4 +46,11 @@ export function saveSystemSettings(value: SystemSettings): Promise<SystemSetting
 export async function testSMTP(to: string): Promise<void> {
   const response = await fetch(apiUrl('admin/settings/email/test'), { method:'POST', credentials:'same-origin', cache:'no-store', headers:{'Content-Type':'application/json'}, body:JSON.stringify({to}) });
   if (!response.ok) throw new Error((await response.text()) || 'SMTP 测试失败');
+}
+
+export type NetworkDiscoverySettings = Pick<SystemSettings, 'networkScanCIDR' | 'networkScanPort'>;
+
+export async function saveNetworkDiscoverySettings(value: NetworkDiscoverySettings): Promise<SystemSettings> {
+  const latest = await loadSystemSettings();
+  return saveSystemSettings({ ...latest, ...value, smtpPassword: '' });
 }

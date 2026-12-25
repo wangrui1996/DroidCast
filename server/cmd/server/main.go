@@ -62,6 +62,7 @@ func main() {
 	scrcpyAdapter.SetAudioPublisher(t.PublishAudio)
 	devices := device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
 	devices.SetAutoUnlockProvider(accountStore)
+	devices.SetNetworkDiscovery(func() (string, int) { v := runtimeSettings.Get(); return v.NetworkScanCIDR, v.NetworkScanPort })
 	wirelessDevices, err := accountStore.ListWirelessDevices(ctx)
 	if err != nil {
 		log.Fatalf("load saved wireless ADB devices: %v", err)

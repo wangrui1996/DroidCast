@@ -13,6 +13,13 @@ export interface AndroidDevice {
   usbState?: string;
   tcpState?: string;
 }
+export interface AdminDevice extends AndroidDevice { ignored: boolean; }
+export interface DevicePreferences { deviceId: string; ignored: boolean; }
+export function setDeviceIgnored(deviceId: string, ignored: boolean): Promise<DevicePreferences> {
+  return request<DevicePreferences>(`admin/devices/${encodeURIComponent(deviceId)}/preferences`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ignored }),
+  });
+}
 export const VIDEO_QUALITY_OPTIONS = [
   { value: '', label: '跟随系统推荐' },
   { value: '480p', label: '流畅 · 480p' },
@@ -42,7 +49,7 @@ export interface AdminUser {
   defaultDeviceId?: string;
   devices: string[];
 }
-export function listAdminDevices(): Promise<AndroidDevice[]> { return request<AndroidDevice[]>('admin/devices'); }
+export function listAdminDevices(): Promise<AdminDevice[]> { return request<AdminDevice[]>('admin/devices'); }
 export function listUsers(): Promise<AdminUser[]> { return request<AdminUser[]>('admin/users'); }
 export function createUser(email: string, username: string, password: string): Promise<AdminUser> {
   return request<AdminUser>('admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, username, password }) });
@@ -60,8 +67,8 @@ export interface WirelessConnection {
   port: number;
   tcpSerial: string;
 }
-export function scanAdminDevices(): Promise<AndroidDevice[]> {
-  return request<AndroidDevice[]>('admin/devices/scan', { method: 'POST' });
+export function scanAdminDevices(): Promise<AdminDevice[]> {
+  return request<AdminDevice[]>('admin/devices/scan', { method: 'POST' });
 }
 export function enableTCPADB(usbSerial: string, port = 5555): Promise<WirelessConnection> {
   return request<WirelessConnection>('admin/devices/tcp/enable', {
