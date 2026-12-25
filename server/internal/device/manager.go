@@ -192,7 +192,7 @@ func (m *Manager) updateDevices(ctx context.Context, raw []adb.Device) {
 	for _, d := range m.devices {
 		previous[d.Serial] = d.State
 	}
-	m.devices = append([]adb.Device(nil), list...)
+	m.devices = append([]adb.Device{}, list...)
 	selected := m.selected
 
 	var found *adb.Device
@@ -384,7 +384,7 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 	if deviceID == "" {
 		deviceID = m.preferredSerial
 	}
-	devices := append([]adb.Device(nil), m.devices...)
+	devices := append([]adb.Device{}, m.devices...)
 	m.mu.Unlock()
 
 	if deviceID == "" {

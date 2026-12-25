@@ -85,7 +85,7 @@ func (c *ExecClient) Devices(ctx context.Context) ([]Device, error) {
 }
 
 func parseDevices(output string) []Device {
-	var devices []Device
+	devices := []Device{}
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
