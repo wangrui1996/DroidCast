@@ -10,7 +10,7 @@ interface StageSize {
   height: number;
 }
 
-interface ViewportRect extends StageSize {
+export interface ViewportRect extends StageSize {
   left: number;
   top: number;
 }
@@ -57,7 +57,16 @@ export function useVisualViewport(
   const media = window.matchMedia(MOBILE_QUERY);
   const mobile = ref(media.matches);
   const layout = ref<Layout>({ mode: 'normal' });
+  // The shell may retain CSS sizing while the image uses a conservative
+  // visible rectangle, even when the viewport origin is aligned.
+  const visibleViewport = ref<ViewportRect>();
+  function setVisibleViewport(next?: ViewportRect) {
+    const current = visibleViewport.value;
+    if (current && next && sameRect(current, next)) return;
+    visibleViewport.value = next;
+  }
   let baseline: StageSize | undefined;
+  let retainedFitBounds: ViewportRect | undefined;
   let dismissalTimer: number | undefined;
   let entryFrame: number | undefined;
   // A closing keyboard can leave the last visualViewport snapshot behind.
@@ -76,6 +85,7 @@ export function useVisualViewport(
     if (dismissalTimer !== undefined) window.clearTimeout(dismissalTimer);
     dismissalTimer = undefined;
     baseline = undefined;
+    retainedFitBounds = undefined;
   }
 
   function reset() {
@@ -83,6 +93,7 @@ export function useVisualViewport(
     dismissedSnapshot = undefined;
     if (entryFrame !== undefined) window.cancelAnimationFrame(entryFrame);
     entryFrame = undefined;
+    setVisibleViewport();
     setLayout({ mode: 'normal' });
   }
 
@@ -94,12 +105,30 @@ export function useVisualViewport(
     };
   }
 
+  function captureKeyboardBaseline() {
+    const box = stage.value?.getBoundingClientRect();
+    baseline = captureStage();
+    keyboardLayoutWidth = document.documentElement.clientWidth;
+    const visual = visibleViewport.value;
+    retainedFitBounds = undefined;
+    if (!box || !visual) return;
+    const left = Math.max(box.left, visual.left);
+    const top = Math.max(box.top, visual.top);
+    const width = Math.min(box.right, visual.left + visual.width) - left;
+    const height = Math.min(box.bottom, visual.top + visual.height) - top;
+    if (width > 0 && height > 0) {
+      retainedFitBounds = { left: left - box.left, top: top - box.top, width, height };
+    }
+  }
+
   function updateNormal(visual: ViewportRect | undefined) {
     if (dismissedSnapshot && visual && sameRect(dismissedSnapshot, visual)) {
+      setVisibleViewport();
       setLayout({ mode: 'normal' });
       return;
     }
     dismissedSnapshot = undefined;
+    setVisibleViewport(visual);
 
     // A height-only snapshot can be stale after device selection/login.
     // Keep CSS in charge when the visual and layout origins are aligned.
@@ -124,7 +153,8 @@ export function useVisualViewport(
       return;
     }
 
-    if (!baseline) baseline = captureStage();
+    if (!baseline) captureKeyboardBaseline();
+    if (!baseline) return;
     const layoutWidth = document.documentElement.clientWidth;
     const height = visual?.height ?? window.innerHeight;
     const left = visual?.left ?? 0;
@@ -141,6 +171,7 @@ export function useVisualViewport(
       }
       keyboardLayoutWidth = layoutWidth;
       baseline = { width: layoutWidth, height: window.innerHeight };
+      retainedFitBounds = undefined;
     }
     if (!inputOpen.value && height >= baseline.height - EPSILON) {
       clearKeyboard();
@@ -149,6 +180,11 @@ export function useVisualViewport(
     }
 
     const stageHeight = Math.max(baseline.height, height);
+    // Keep the pre-keyboard image bounds, not the shrunken keyboard viewport.
+    // The previous fit can be smaller than the CSS shell (e.g. after login).
+    setVisibleViewport(retainedFitBounds ? {
+      ...retainedFitBounds, left: left + retainedFitBounds.left, top: top + retainedFitBounds.top,
+    } : undefined);
     setLayout({
       mode: 'keyboard',
       rect: { left, top, width: baseline.width, height: stageHeight },
@@ -202,10 +238,7 @@ export function useVisualViewport(
     if (open) {
       dismissedSnapshot = undefined;
       // Capture before the input gains focus (same user gesture).
-      if (!baseline) {
-        baseline = captureStage();
-        keyboardLayoutWidth = document.documentElement.clientWidth;
-      }
+      if (!baseline) captureKeyboardBaseline();
     } else if (previous && baseline) {
       dismissalTimer = window.setTimeout(() => {
         dismissedSnapshot = readVisualViewport();
@@ -235,5 +268,5 @@ export function useVisualViewport(
     window.visualViewport?.removeEventListener('scroll', update);
   });
 
-  return { mobile, style, keyboardActive };
+  return { mobile, style, keyboardActive, visibleViewport };
 }

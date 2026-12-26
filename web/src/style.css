@@ -10,7 +10,9 @@ button { font: inherit }
 .screen-stage { position: absolute; inset: 58px 108px 0 0; display: grid; place-items: center; overflow: hidden; background: radial-gradient(ellipse at 50% 45%, #273247 0%, #151b28 48%, #090b10 100%) }
 .screen-backdrop, .screen-backdrop-canvas { position: absolute; inset: -28px; width: calc(100% + 56px); height: calc(100% + 56px); object-fit: cover; filter: blur(28px) brightness(.34) saturate(.78); transform: scale(1.06); pointer-events: none }
 .screen-backdrop-canvas { display: none }
-.screen-foreground { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; object-position: center }
+/* Explicit image geometry is supplied by useProjectionLayout. Never show
+   the browser's initial intrinsic-size frame before the dimensions exist. */
+.screen-foreground { position: absolute; display: block; object-fit: contain; object-position: center; visibility: hidden }
 .remote-video { z-index: 1; pointer-events: none }
 .screen-input { z-index: 2; touch-action: none }
 .remote.transport-websocket .screen-backdrop { display: none }
@@ -48,7 +50,7 @@ button { font: inherit }
 .remote-mobile .screen-stage { inset: 0; min-width: 0; min-height: 0 }
 .remote-mobile .keyboard-panel { bottom: calc(var(--remote-keyboard-offset, 0px) + max(8px, env(safe-area-inset-bottom))); width: min(460px, calc(100% - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right)))); padding: 8px; gap: 6px }
 .remote-mobile .keyboard-panel button { padding: 9px 10px; font-size: 13px }
-.remote-mobile .remote-controls { inset: 0; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); display: block }
+.remote-mobile .remote-controls { inset: var(--remote-visible-top, 0px) var(--remote-visible-right, 0px) var(--remote-visible-bottom, 0px) var(--remote-visible-left, 0px); padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); display: block }
 .remote-mobile .remote-controls.controls-hidden { display: none }
 .assistive-trigger { position: absolute; z-index: 2; width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid #ffffff55; border-radius: 50%; background: #202631d9; box-shadow: 0 5px 20px #0008; cursor: grab; opacity: .78; touch-action: none; pointer-events: auto }
 .assistive-trigger:active, .assistive-trigger.menu-open { opacity: 1; cursor: grabbing }

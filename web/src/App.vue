@@ -4,6 +4,7 @@ import AssistiveTouch from './components/AssistiveTouch.vue';
 import KeyboardPanel from './components/KeyboardPanel.vue';
 import RemoteHeader from './components/RemoteHeader.vue';
 import { useVisualViewport } from './composables/useVisualViewport';
+import { useProjectionLayout } from './composables/useProjectionLayout';
 import Login from './components/Login.vue';
 import AdminDashboard from './components/AdminDashboard.vue';
 import DeviceSelector from './components/DeviceSelector.vue';
@@ -39,6 +40,7 @@ interface ServiceConfig {
 }
 
 const remoteStage = ref<HTMLElement>();
+const projectionStage = ref<HTMLElement>();
 const canvas = ref<HTMLCanvasElement>();
 const remoteVideo = ref<HTMLVideoElement>();
 const backdropVideo = ref<HTMLVideoElement>();
@@ -58,7 +60,9 @@ const transportName = ref<TransportKind>('websocket');
 const showKeyboard = ref(false);
 const keyboardPanel = ref<InstanceType<typeof KeyboardPanel>>();
 const isRemote = computed(() => page.value === 'remote');
-const { mobile, style: viewportStyle, keyboardActive } = useVisualViewport(isRemote, showKeyboard, remoteStage);
+const { mobile, style: viewportStyle, keyboardActive, visibleViewport } = useVisualViewport(isRemote, showKeyboard, remoteStage);
+const projection = useProjectionLayout(projectionStage, visibleViewport, viewportStyle);
+const { style: frameStyle, frame: fittedFrame, uiInsets } = projection;
 const audioEnabled = computed(() => ['starting', 'waiting', 'playing'].includes(audioPlayback.value.state));
 const audioLabel = computed(() => !audioAvailable.value ? '声音不可用' : audioEnabled.value ? '关闭声音' : '开启声音');
 const audioStatus = computed(() => {
@@ -178,6 +182,7 @@ async function start(serial: string): Promise<void> {
     if (!response.ok) throw new Error(`读取服务配置失败 (${response.status})`);
     const config = await response.json() as ServiceConfig;
     if (generation !== remoteGeneration || !isRemote.value) return;
+    projection.clearSource();
     transportName.value = config.transport;
     if (!remoteAudio.value) throw new Error('音频输出未初始化');
     const transport: TransportClient = createTransport(config.transport, {
@@ -196,7 +201,9 @@ async function start(serial: string): Promise<void> {
       if (!canvas.value) throw new Error('Canvas 尚未初始化');
       decoder = new H264CanvasDecoder(canvas.value, message => {
         if (!disposed && client === transport) status.value = message;
-      }, backdropCanvas.value);
+      }, backdropCanvas.value, (width, height) => {
+        if (client === transport && isRemote.value) projection.setSource(width, height);
+      });
       transport.onVideoPacket(packet => { if (client === transport) decoder?.push(packet); });
     }
 
@@ -252,49 +259,24 @@ function sendText(text: string): void {
   if (text) client?.sendControl({ type: 'text', text });
 }
 
-function displayedSize(): { width: number; height: number } | undefined {
-  if (transportName.value === 'webrtc' && remoteVideo.value?.videoWidth) {
-    return { width: remoteVideo.value.videoWidth, height: remoteVideo.value.videoHeight };
-  }
-  if (canvas.value?.width && canvas.value.height) {
-    return { width: canvas.value.width, height: canvas.value.height };
-  }
-  return undefined;
-}
-
 function pointer(event: PointerEvent, action: string): void {
   const element = canvas.value;
-  if (!element) return;
-
-  if (action === 'down' && !element.hasPointerCapture(event.pointerId)) {
-    element.setPointerCapture(event.pointerId);
-  }
+  if (!element || !fittedFrame.value) return;
   if (action !== 'down' && !activePointers.has(event.pointerId)) return;
 
+  // Both the displayed image and the touch surface share the same fitted
+  // rectangle, so there is no second aspect-ratio calculation.
   const rect = element.getBoundingClientRect();
-  const source = displayedSize();
-  let left = rect.left;
-  let top = rect.top;
-  let width = rect.width;
-  let height = rect.height;
-
-  // The phone image is letterboxed with object-fit: contain. Map touch points
-  // to the actual image rectangle rather than the surrounding black bars.
-  if (source && source.width > 0 && source.height > 0) {
-    const scale = Math.min(rect.width / source.width, rect.height / source.height);
-    width = source.width * scale;
-    height = source.height * scale;
-    left += (rect.width - width) / 2;
-    top += (rect.height - height) / 2;
-  }
-
-  const rawX = (event.clientX - left) / width;
-  const rawY = (event.clientY - top) / height;
+  if (!rect.width || !rect.height) return;
+  const rawX = (event.clientX - rect.left) / rect.width;
+  const rawY = (event.clientY - rect.top) / rect.height;
   if (action === 'down' && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1)) return;
+  if (action === 'down') {
+    if (!element.hasPointerCapture(event.pointerId)) element.setPointerCapture(event.pointerId);
+    activePointers.add(event.pointerId);
+  }
   const x = Math.max(0, Math.min(1, rawX));
   const y = Math.max(0, Math.min(1, rawY));
-  if (action === 'down') activePointers.add(event.pointerId);
-
   control({ type: 'pointer', action, x, y, pointerId: event.pointerId });
   if (action === 'up' || action === 'cancel') activePointers.delete(event.pointerId);
 }
@@ -317,11 +299,15 @@ function toggleAudio(): void {
 }
 
 function onRemoteStream(stream: MediaStream): void {
+  projection.clearSource();
   if (remoteVideo.value) remoteVideo.value.srcObject = stream;
   if (backdropVideo.value) backdropVideo.value.srcObject = stream;
 }
 
 function onVideoReady(): void {
+  const video = remoteVideo.value;
+  if (transportName.value !== 'webrtc' || !video?.videoWidth || !video.videoHeight) return;
+  projection.setSource(video.videoWidth, video.videoHeight);
   status.value = 'WebRTC 视频已连接';
 }
 
@@ -407,6 +393,7 @@ async function stopRemote(): Promise<void> {
   deviceConnectPromise = undefined;
   showKeyboard.value = false;
   activePointers.clear();
+  projection.clearSource();
   decoder?.close();
   decoder = undefined;
   const transport = client;
@@ -449,12 +436,12 @@ onBeforeUnmount(() => {
     <DeviceSelector v-else-if="page === 'devices'" :username="username" :default-device-id="defaultDeviceId" @select="enterDevice" @logout="signOut" />
     <main v-else-if="page === 'remote'" ref="remoteStage" class="remote"
       :class="[`transport-${transportName}`, { 'remote-mobile': mobile, 'remote-viewport-adjusted': !!viewportStyle, 'remote-keyboard-active': keyboardActive }]"
-      :style="viewportStyle">
-      <section class="screen-stage">
+      :style="[viewportStyle, uiInsets]">
+      <section ref="projectionStage" class="screen-stage">
         <video ref="backdropVideo" class="screen-backdrop" autoplay playsinline muted />
         <canvas ref="backdropCanvas" class="screen-backdrop-canvas" aria-hidden="true" />
-        <video ref="remoteVideo" class="screen-foreground remote-video" autoplay playsinline muted @loadedmetadata="onVideoReady" />
-        <canvas ref="canvas" class="screen-foreground screen-input"
+        <video ref="remoteVideo" class="screen-foreground remote-video" :style="frameStyle" autoplay playsinline muted @loadedmetadata="onVideoReady" @resize="onVideoReady" />
+        <canvas ref="canvas" class="screen-foreground screen-input" :style="frameStyle"
           @pointerdown="event => pointer(event, 'down')" @pointermove="event => pointer(event, 'move')"
           @pointerup="event => pointer(event, 'up')" @pointercancel="event => pointer(event, 'cancel')" />
         <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" @send="sendText" @close="showKeyboard = false" />
