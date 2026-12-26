@@ -58,7 +58,7 @@ const transportName = ref<TransportKind>('websocket');
 const showKeyboard = ref(false);
 const keyboardPanel = ref<InstanceType<typeof KeyboardPanel>>();
 const isRemote = computed(() => page.value === 'remote');
-const { mobile, style: viewportStyle } = useVisualViewport(isRemote, showKeyboard, remoteStage);
+const { mobile, style: viewportStyle, keyboardActive } = useVisualViewport(isRemote, showKeyboard, remoteStage);
 const audioEnabled = computed(() => ['starting', 'waiting', 'playing'].includes(audioPlayback.value.state));
 const audioLabel = computed(() => !audioAvailable.value ? '声音不可用' : audioEnabled.value ? '关闭声音' : '开启声音');
 const audioStatus = computed(() => {
@@ -382,8 +382,10 @@ function onAuthenticated(session: AuthSession): void {
 
 async function enterDevice(serial: string): Promise<void> {
   // Release focus left by the previous page (e.g. the login keyboard).
-  if (mobile.value && document.activeElement instanceof HTMLElement) {
-    document.activeElement.blur();
+  if (mobile.value) {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    // Reset the old page while it is still scrollable, before locking it.
+    window.scrollTo(0, 0);
   }
   selectedDeviceSerial.value = serial;
   page.value = 'remote';
@@ -446,7 +448,7 @@ onBeforeUnmount(() => {
     <AdminDashboard v-else-if="page === 'admin'" :username="username" @select="enterDevice" @logout="signOut" />
     <DeviceSelector v-else-if="page === 'devices'" :username="username" :default-device-id="defaultDeviceId" @select="enterDevice" @logout="signOut" />
     <main v-else-if="page === 'remote'" ref="remoteStage" class="remote"
-      :class="[`transport-${transportName}`, { 'remote-mobile': mobile, 'remote-keyboard-active': !!viewportStyle }]"
+      :class="[`transport-${transportName}`, { 'remote-mobile': mobile, 'remote-viewport-adjusted': !!viewportStyle, 'remote-keyboard-active': keyboardActive }]"
       :style="viewportStyle">
       <section class="screen-stage">
         <video ref="backdropVideo" class="screen-backdrop" autoplay playsinline muted />

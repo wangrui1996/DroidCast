@@ -1,17 +1,53 @@
-import { onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
 
 const MOBILE_QUERY = '(max-width: 767px), (hover: none) and (pointer: coarse)';
 const KEYBOARD_DISMISS_TIMEOUT = 600;
+const ENTRY_SETTLE_MS = 1000;
+const EPSILON = 2;
 
 interface StageSize {
   width: number;
   height: number;
 }
 
+interface ViewportRect extends StageSize {
+  left: number;
+  top: number;
+}
+
+type Layout = { mode: 'normal' } | {
+  mode: 'panned' | 'keyboard';
+  rect: ViewportRect;
+  keyboardOffset: number;
+};
+
+function readVisualViewport(): ViewportRect | undefined {
+  const visual = window.visualViewport;
+  if (!visual || Math.abs(visual.scale - 1) >= 0.02) return undefined;
+  const rect = {
+    left: Math.max(0, visual.offsetLeft),
+    top: Math.max(0, visual.offsetTop),
+    width: visual.width,
+    height: visual.height,
+  };
+  return Object.values(rect).every(Number.isFinite) && rect.width > 0 && rect.height > 0
+    ? rect : undefined;
+}
+
+function sameRect(a: ViewportRect, b: ViewportRect): boolean {
+  return Math.abs(a.left - b.left) < 1 && Math.abs(a.top - b.top) < 1 &&
+    Math.abs(a.width - b.width) < 1 && Math.abs(a.height - b.height) < 1;
+}
+
+function isPanned(rect: ViewportRect): boolean {
+  return rect.left >= EPSILON || rect.top >= EPSILON;
+}
+
 /**
- * Normal projection is sized exclusively by CSS (100dvh). Capture its actual
- * rendered size only when opening the remote keyboard, so a stale visual
- * viewport from login/device selection can never pin the initial projection.
+ * CSS owns the aligned projection size (100dvh). When the unzoomed visual
+ * viewport is panned away from the layout origin, fit the entire image to
+ * that visible rectangle instead of clipping its top/left. A remote
+ * keyboard session alone freezes the pre-keyboard projection dimensions.
  */
 export function useVisualViewport(
   active: Readonly<Ref<boolean>>,
@@ -20,15 +56,34 @@ export function useVisualViewport(
 ) {
   const media = window.matchMedia(MOBILE_QUERY);
   const mobile = ref(media.matches);
-  const style = ref<Record<string, string>>();
+  const layout = ref<Layout>({ mode: 'normal' });
   let baseline: StageSize | undefined;
   let dismissalTimer: number | undefined;
+  let entryFrame: number | undefined;
+  // A closing keyboard can leave the last visualViewport snapshot behind.
+  // Do not reuse that snapshot as a normal-page pan after the fallback.
+  let dismissedSnapshot: ViewportRect | undefined;
 
-  function clearKeyboardLayout() {
+  function setLayout(next: Layout) {
+    const current = layout.value;
+    if (current.mode === next.mode && (current.mode === 'normal' ||
+        (next.mode !== 'normal' && sameRect(current.rect, next.rect) &&
+          Math.abs(current.keyboardOffset - next.keyboardOffset) < 1))) return;
+    layout.value = next;
+  }
+
+  function clearKeyboard() {
     if (dismissalTimer !== undefined) window.clearTimeout(dismissalTimer);
     dismissalTimer = undefined;
     baseline = undefined;
-    style.value = undefined;
+  }
+
+  function reset() {
+    clearKeyboard();
+    dismissedSnapshot = undefined;
+    if (entryFrame !== undefined) window.cancelAnimationFrame(entryFrame);
+    entryFrame = undefined;
+    setLayout({ mode: 'normal' });
   }
 
   function captureStage(): StageSize {
@@ -39,74 +94,124 @@ export function useVisualViewport(
     };
   }
 
+  function updateNormal(visual: ViewportRect | undefined) {
+    if (dismissedSnapshot && visual && sameRect(dismissedSnapshot, visual)) {
+      setLayout({ mode: 'normal' });
+      return;
+    }
+    dismissedSnapshot = undefined;
+
+    // A height-only snapshot can be stale after device selection/login.
+    // Keep CSS in charge when the visual and layout origins are aligned.
+    // A nonzero origin, however, would actually clip the projection.
+    if (!visual || !isPanned(visual)) {
+      setLayout({ mode: 'normal' });
+      return;
+    }
+    setLayout({ mode: 'panned', rect: visual, keyboardOffset: 0 });
+  }
+
   function update() {
     mobile.value = media.matches;
     if (!active.value || !mobile.value) {
-      clearKeyboardLayout();
+      reset();
       return;
     }
-    // No visualViewport measurements or pixel overrides during normal
-    // projection: CSS reacts to browser chrome and page layout automatically.
+    if (!stage.value) return;
+    const visual = readVisualViewport();
     if (!inputOpen.value && dismissalTimer === undefined) {
-      clearKeyboardLayout();
+      updateNormal(visual);
       return;
     }
 
     if (!baseline) baseline = captureStage();
-    const visual = window.visualViewport;
-    // Do not counteract intentional pinch zoom.
-    const unscaled = !visual || Math.abs(visual.scale - 1) < 0.02;
     const layoutWidth = document.documentElement.clientWidth;
-    const width = unscaled && visual ? visual.width : layoutWidth;
-    const height = unscaled && visual ? visual.height : window.innerHeight;
-    const left = unscaled ? visual?.offsetLeft ?? 0 : 0;
-    const top = unscaled ? visual?.offsetTop ?? 0 : 0;
-    if (!width || !height) return;
+    const height = visual?.height ?? window.innerHeight;
+    const left = visual?.left ?? 0;
+    const top = visual?.top ?? 0;
+    if (!height) return;
 
-    // A rotated layout needs a new baseline, not the dimensions of the
-    // previous orientation. During dismissal CSS can take over immediately.
-    if (Math.abs(baseline.width - layoutWidth) > 48) {
+    // Rotation during input must not retain the previous orientation.
+    // Compare with layout width captured separately from any panned size.
+    if (Math.abs(keyboardLayoutWidth - layoutWidth) > 48) {
       if (!inputOpen.value) {
-        clearKeyboardLayout();
+        clearKeyboard();
+        updateNormal(visual);
         return;
       }
+      keyboardLayoutWidth = layoutWidth;
       baseline = { width: layoutWidth, height: window.innerHeight };
     }
-
-    if (!inputOpen.value && height >= baseline.height - 2 &&
-        Math.abs(left) < 2 && Math.abs(top) < 2) {
-      clearKeyboardLayout();
+    if (!inputOpen.value && height >= baseline.height - EPSILON) {
+      clearKeyboard();
+      updateNormal(visual);
       return;
     }
 
     const stageHeight = Math.max(baseline.height, height);
-    style.value = {
-      '--remote-left': `${left}px`,
-      '--remote-top': `${top}px`,
-      '--remote-width': `${baseline.width}px`,
-      '--remote-stage-height': `${stageHeight}px`,
-      '--remote-keyboard-offset': `${Math.max(0, stageHeight - height)}px`,
-    };
+    setLayout({
+      mode: 'keyboard',
+      rect: { left, top, width: baseline.width, height: stageHeight },
+      keyboardOffset: Math.max(0, stageHeight - height),
+    });
   }
 
-  // Switching pages only clears transient keyboard state. It never samples
-  // the visual viewport before Vue mounts the new projection DOM.
-  watch(active, clearKeyboardLayout, { flush: 'sync' });
+  let keyboardLayoutWidth = 0;
+  const keyboardActive = computed(() => layout.value.mode === 'keyboard');
+  const style = computed(() => {
+    const value = layout.value;
+    if (value.mode === 'normal') return undefined;
+    return {
+      '--remote-left': `${value.rect.left}px`,
+      '--remote-top': `${value.rect.top}px`,
+      '--remote-width': `${value.rect.width}px`,
+      '--remote-stage-height': `${value.rect.height}px`,
+      '--remote-keyboard-offset': `${value.keyboardOffset}px`,
+    };
+  });
+
+  function settleEntry() {
+    if (entryFrame !== undefined) window.cancelAnimationFrame(entryFrame);
+    if (!active.value || !mobile.value || !stage.value) {
+      entryFrame = undefined;
+      return;
+    }
+    // Start immediately after the projection DOM mounts, then sample during
+    // browser chrome/focus animations. Events handle subsequent changes.
+    // Some initial updates arrive without a visualViewport resize event.
+    const until = performance.now() + ENTRY_SETTLE_MS;
+    const frame = () => {
+      entryFrame = undefined;
+      if (!active.value || !mobile.value || !stage.value) return;
+      update();
+      if (performance.now() < until) entryFrame = window.requestAnimationFrame(frame);
+    };
+    update();
+    entryFrame = window.requestAnimationFrame(frame);
+  }
+
+  watch(active, reset, { flush: 'sync' });
+  watch([active, stage], settleEntry, { flush: 'post' });
   watch(inputOpen, (open, previous) => {
     if (dismissalTimer !== undefined) window.clearTimeout(dismissalTimer);
     dismissalTimer = undefined;
     if (!active.value || !mobile.value) {
-      clearKeyboardLayout();
+      reset();
       return;
     }
     if (open) {
-      // Synchronous capture: the caller focuses the input immediately after
-      // setting inputOpen, before the browser can shrink the viewport.
-      if (!baseline) baseline = captureStage();
+      dismissedSnapshot = undefined;
+      // Capture before the input gains focus (same user gesture).
+      if (!baseline) {
+        baseline = captureStage();
+        keyboardLayoutWidth = document.documentElement.clientWidth;
+      }
     } else if (previous && baseline) {
-      // Keep the projection fixed during the keyboard closing animation.
-      // If browser chrome changes too, the timeout hands sizing back to CSS.
-      dismissalTimer = window.setTimeout(clearKeyboardLayout, KEYBOARD_DISMISS_TIMEOUT);
+      dismissalTimer = window.setTimeout(() => {
+        dismissedSnapshot = readVisualViewport();
+        clearKeyboard();
+        update();
+      }, KEYBOARD_DISMISS_TIMEOUT);
     }
     update();
   }, { flush: 'sync' });
@@ -114,17 +219,21 @@ export function useVisualViewport(
   onMounted(() => {
     media.addEventListener('change', update);
     window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('pageshow', settleEntry);
     window.visualViewport?.addEventListener('resize', update);
     window.visualViewport?.addEventListener('scroll', update);
     update();
   });
   onBeforeUnmount(() => {
-    clearKeyboardLayout();
+    reset();
     media.removeEventListener('change', update);
     window.removeEventListener('resize', update);
+    window.removeEventListener('scroll', update);
+    window.removeEventListener('pageshow', settleEntry);
     window.visualViewport?.removeEventListener('resize', update);
     window.visualViewport?.removeEventListener('scroll', update);
   });
 
-  return { mobile, style };
+  return { mobile, style, keyboardActive };
 }
