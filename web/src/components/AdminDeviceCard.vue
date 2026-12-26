@@ -33,11 +33,11 @@ const emit = defineEmits<{ security: [device: AdminDevice]; select: [serial: str
             <span class="connection-name"><span class="connection-icon">USB</span>USB</span>
             <span class="connection-value" :class="connectionTone(usbStatus(device))">{{ usbStatus(device) }}</span>
           </div>
-          <div class="connection-row">
+          <div class="connection-row tcp-connection-row">
             <span class="connection-name"><span class="connection-icon tcp">TCP</span>TCP ADB</span>
+            <span v-if="device.tcpSerial" class="connection-address" :title="device.tcpSerial">{{ device.tcpSerial }}</span>
             <span class="connection-value" :class="connectionTone(tcpStatus(device))">{{ tcpStatus(device) }}</span>
           </div>
-          <p v-if="device.tcpSerial" class="connection-address">TCP 地址：{{ device.tcpSerial }}</p>
           <button
             v-if="device.usbSerial && !device.tcpSerial && device.connectionType === 'usb' && ['device', 'identity_unverified'].includes(device.state)"
             class="secondary enable-tcp-button"
@@ -92,7 +92,7 @@ const emit = defineEmits<{ security: [device: AdminDevice]; select: [serial: str
 .tone-online{color:#6ee7a8}
 .tone-warning{color:#fbbf24}
 .tone-muted{color:#8d99aa}
-.connection-address{margin:5px 0 0 39px;color:#8d99aa;font-size:11px;overflow-wrap:anywhere}
+.tcp-connection-row{gap:8px}.tcp-connection-row .connection-name,.tcp-connection-row .connection-value{flex:none;white-space:nowrap}.tcp-connection-row .connection-icon{flex:none}.connection-address{flex:1;min-width:0;color:#8d99aa;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left;user-select:all}
 .device-card-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .device-card-header{display:grid;grid-template-columns:68px minmax(0,1fr) auto;align-items:center;gap:13px}
 .device-status{grid-row:1;display:flex;min-height:52px;align-items:center;justify-content:center;text-align:center;white-space:nowrap}
@@ -127,4 +127,5 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .security-disabled { background: #303949; color: #aab4c3; }
 
 @media(max-width:600px){.device-card{padding:14px}.device-card-header{grid-template-columns:54px minmax(0,1fr);gap:10px}.device-status{grid-column:1;grid-row:1;min-height:54px;white-space:normal;padding:4px}.device-heading{grid-column:2;grid-row:1}.device-card-actions{grid-column:1/-1;justify-content:flex-end;flex-wrap:wrap}.device-card-actions button{flex:1}}
+@media(max-width:360px){.tcp-connection-row .connection-icon{display:none}.tcp-connection-row{gap:6px}}
 </style>

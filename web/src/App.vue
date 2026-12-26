@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, nextTick, ref } from 'vue';
+import { computed, onMounted, onBeforeUnmount, nextTick, ref } from 'vue';
 import AssistiveTouch from './components/AssistiveTouch.vue';
+import KeyboardPanel from './components/KeyboardPanel.vue';
+import RemoteHeader from './components/RemoteHeader.vue';
+import { useVisualViewport } from './composables/useVisualViewport';
 import Login from './components/Login.vue';
 import AdminDashboard from './components/AdminDashboard.vue';
 import DeviceSelector from './components/DeviceSelector.vue';
 import type { AuthSession } from './api/auth';
 import { getSession, logout } from './api/auth';
 import { createTransport } from './transport/factory';
-import type { ControlEvent, TransportClient, TransportKind } from './transport/types';
+import type { AudioStatus, ControlEvent, TransportClient, TransportKind } from './transport/types';
 import { apiUrl } from './config/runtime';
 import { H264CanvasDecoder } from './video/decoder';
 
@@ -40,7 +43,7 @@ const remoteVideo = ref<HTMLVideoElement>();
 const backdropVideo = ref<HTMLVideoElement>();
 const backdropCanvas = ref<HTMLCanvasElement>();
 const remoteAudio = ref<HTMLAudioElement>();
-const audioEnabled = ref(false);
+const audioPlayback = ref<AudioStatus>({ state: 'off' });
 const audioAvailable = ref(false);
 const status = ref('正在初始化');
 const authResolved = ref(false);
@@ -52,7 +55,18 @@ const defaultDeviceId = ref('');
 const selectedDeviceSerial = ref('');
 const transportName = ref<TransportKind>('websocket');
 const showKeyboard = ref(false);
-const keyboardText = ref('');
+const keyboardPanel = ref<InstanceType<typeof KeyboardPanel>>();
+const isRemote = computed(() => page.value === 'remote');
+const { mobile, style: viewportStyle } = useVisualViewport(isRemote, showKeyboard);
+const audioEnabled = computed(() => ['starting', 'waiting', 'playing'].includes(audioPlayback.value.state));
+const audioLabel = computed(() => !audioAvailable.value ? '声音不可用' : audioEnabled.value ? '关闭声音' : '开启声音');
+const audioStatus = computed(() => {
+  const playback = audioPlayback.value;
+  if (playback.message) return playback.message;
+  return { off: '', starting: '正在开启声音', waiting: '等待音频播放', playing: '音频播放中', error: '声音开启失败' }[playback.state];
+});
+const returnLabel = computed(() => role.value === 'admin' ? '管理后台' : '设备列表');
+const fullscreenAvailable = document.fullscreenEnabled && typeof document.documentElement.requestFullscreen === 'function';
 
 let client: TransportClient | undefined;
 let decoder: H264CanvasDecoder | undefined;
@@ -60,6 +74,7 @@ let devicePollTimer: number | undefined;
 let disposed = false;
 let deviceConnectPromise: Promise<void> | undefined;
 let lastConnectAttempt = 0;
+let remoteGeneration = 0;
 const activePointers = new Set<number>();
 const DEVICE_POLL_INTERVAL_MS = 3_000;
 const CONNECT_RETRY_INTERVAL_MS = 5_000;
@@ -83,7 +98,9 @@ async function connectDevice(serial: string): Promise<void> {
 }
 
 async function connectDeviceOnce(serial: string): Promise<void> {
+  const generation = remoteGeneration;
   const snapshot = await fetchDeviceSnapshot();
+  if (generation !== remoteGeneration || !isRemote.value) return;
 
   // Always ask the backend to join/validate this device session. It chooses
   // the user's saved profile, enforces the admin ceiling and shares any
@@ -101,6 +118,7 @@ async function connectDeviceOnce(serial: string): Promise<void> {
   if (snapshot.connected && snapshot.deviceId && snapshot.deviceId !== serial) {
     const disconnected = await fetch(apiUrl('device/disconnect'), { method: 'POST', credentials: 'same-origin' });
     if (!disconnected.ok) throw new Error('切换设备失败：无法断开当前设备');
+    if (generation !== remoteGeneration || !isRemote.value) return;
   }
 
   status.value = '正在启动 Android 投屏服务';
@@ -114,10 +132,11 @@ async function connectDeviceOnce(serial: string): Promise<void> {
   });
 
   const result = await response.json().catch(() => ({})) as DeviceSnapshot & { error?: string };
+  if (generation !== remoteGeneration || !isRemote.value) return;
   if (!response.ok) {
     throw new Error(result.error || `连接 Android 设备失败 (${response.status})`);
   }
-  audioAvailable.value = result.audioAvailable === true;
+  updateAudioAvailability(result.audioAvailable === true);
   if (result.status !== 'ready' || !result.scrcpyRunning) {
     throw new Error(result.error || 'Scrcpy 会话尚未就绪');
   }
@@ -126,15 +145,13 @@ async function connectDeviceOnce(serial: string): Promise<void> {
 }
 
 async function pollDevice(serial: string): Promise<void> {
-  if (disposed || deviceConnectPromise) return;
+  if (disposed || deviceConnectPromise || !isRemote.value) return;
+  const generation = remoteGeneration;
 
   try {
     const snapshot = await fetchDeviceSnapshot();
-    audioAvailable.value = snapshot.audioAvailable === true;
-    if (!audioAvailable.value && audioEnabled.value) {
-      audioEnabled.value = false;
-      client?.setAudioEnabled(false);
-    }
+    if (generation !== remoteGeneration || !isRemote.value) return;
+    updateAudioAvailability(snapshot.audioAvailable === true);
     if (snapshot.status === 'ready' && snapshot.scrcpyRunning && snapshot.deviceId === serial) return;
 
     const target = snapshot.devices.find(device => device.serial === serial);
@@ -149,28 +166,37 @@ async function pollDevice(serial: string): Promise<void> {
     if (Date.now() - lastConnectAttempt < CONNECT_RETRY_INTERVAL_MS) return;
     await connectDevice(serial);
   } catch (error) {
-    status.value = error instanceof Error ? error.message : 'Android 设备连接失败';
+    if (generation === remoteGeneration) status.value = error instanceof Error ? error.message : 'Android 设备连接失败';
   }
 }
 
 async function start(serial: string): Promise<void> {
+  const generation = ++remoteGeneration;
   try {
     const response = await fetch(apiUrl('config'), { cache: 'no-store', credentials: 'same-origin' });
     if (!response.ok) throw new Error(`读取服务配置失败 (${response.status})`);
     const config = await response.json() as ServiceConfig;
+    if (generation !== remoteGeneration || !isRemote.value) return;
     transportName.value = config.transport;
-
-    client = createTransport(config.transport);
-    client.onStatus?.(message => {
-      if (!disposed) status.value = message;
+    if (!remoteAudio.value) throw new Error('音频输出未初始化');
+    const transport: TransportClient = createTransport(config.transport, {
+      audio: remoteAudio.value,
+      video: stream => { if (client === transport && isRemote.value) onRemoteStream(stream); },
+    });
+    client = transport;
+    transport.onStatus?.(message => {
+      if (!disposed && client === transport) status.value = message;
+    });
+    transport.onAudioStatus(playback => {
+      if (!disposed && client === transport && isRemote.value) audioPlayback.value = playback;
     });
 
     if (config.transport === 'websocket') {
       if (!canvas.value) throw new Error('Canvas 尚未初始化');
       decoder = new H264CanvasDecoder(canvas.value, message => {
-        if (!disposed) status.value = message;
+        if (!disposed && client === transport) status.value = message;
       }, backdropCanvas.value);
-      client.onVideoPacket(packet => decoder?.push(packet));
+      transport.onVideoPacket(packet => { if (client === transport) decoder?.push(packet); });
     }
 
     if (config.deviceEnabled) {
@@ -178,7 +204,7 @@ async function start(serial: string): Promise<void> {
       try {
         await connectDevice(serial);
       } catch (error) {
-        status.value = error instanceof Error ? error.message : 'Android 设备连接失败';
+        if (generation === remoteGeneration) status.value = error instanceof Error ? error.message : 'Android 设备连接失败';
         return;
       }
     }
@@ -187,40 +213,42 @@ async function start(serial: string): Promise<void> {
     // transports replay cached SPS/PPS + IDR, so subscribing afterwards does
     // not lose the first video frame and prevents unauthorized quality access.
     try {
-      await client.connect();
+      if (generation !== remoteGeneration || client !== transport || !isRemote.value) return;
+      await transport.connect();
     } catch (error) {
-      status.value = error instanceof Error ? error.message : '视频通道连接失败';
+      if (generation === remoteGeneration) status.value = error instanceof Error ? error.message : '视频通道连接失败';
       // WebSocketClient continues reconnecting in the background.
     }
 
+    if (generation !== remoteGeneration || client !== transport) return;
     if (!config.deviceEnabled) {
       status.value = '视频通道已连接 · 设备服务未启用';
     }
   } catch (error) {
-    status.value = error instanceof Error ? error.message : '初始化失败';
+    if (generation === remoteGeneration) status.value = error instanceof Error ? error.message : '初始化失败';
   }
 }
 
-function control(event: unknown): void {
-  const controlEvent = event as ControlEvent;
+function control(controlEvent: ControlEvent): void {
   if (controlEvent.type === 'system' && controlEvent.action === 'keyboard') {
-    showKeyboard.value = !showKeyboard.value;
+    if (showKeyboard.value) showKeyboard.value = false;
+    else {
+      showKeyboard.value = true;
+      keyboardPanel.value?.focus();
+    }
     return;
   }
   if (controlEvent.type === 'system' && controlEvent.action === 'fullscreen') {
-    if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.();
-    else void document.exitFullscreen?.();
+    const operation = document.fullscreenElement
+      ? document.exitFullscreen?.() : document.documentElement.requestFullscreen?.();
+    void operation?.catch(() => { status.value = '当前浏览器无法切换全屏'; });
     return;
   }
   client?.sendControl(controlEvent);
 }
 
-function sendText(): void {
-  const text = keyboardText.value;
-  if (!text) return;
-  client?.sendControl({ type: 'text', text });
-  keyboardText.value = '';
-  showKeyboard.value = false;
+function sendText(text: string): void {
+  if (text) client?.sendControl({ type: 'text', text });
 }
 
 function displayedSize(): { width: number; height: number } | undefined {
@@ -270,34 +298,24 @@ function pointer(event: PointerEvent, action: string): void {
   if (action === 'up' || action === 'cancel') activePointers.delete(event.pointerId);
 }
 
-function onRemoteAudioStream(event: Event): void {
-  const stream = (event as CustomEvent<MediaStream | null>).detail;
-  if (remoteAudio.value) {
-    remoteAudio.value.srcObject = stream;
-    if (stream && audioEnabled.value) void remoteAudio.value.play().catch(() => {
-      status.value = '请再次点击声音按钮以允许浏览器播放音频';
-    });
-  }
+function updateAudioAvailability(available: boolean): void {
+  audioAvailable.value = available;
+  if (!available && audioEnabled.value) void client?.setAudioEnabled(false);
 }
 
 function toggleAudio(): void {
-  if (!audioAvailable.value) {
-    status.value = '当前 Android 设备或系统不支持 Scrcpy 音频采集';
-    return;
-  }
-  audioEnabled.value = !audioEnabled.value;
-  client?.setAudioEnabled(audioEnabled.value);
-  if (remoteAudio.value) {
-    remoteAudio.value.muted = !audioEnabled.value;
-    if (audioEnabled.value) void remoteAudio.value.play().catch(() => {
-      status.value = '浏览器阻止了自动播放，请再次点击声音按钮';
-    });
-    else remoteAudio.value.pause();
-  }
+  if (!audioAvailable.value || !client) return;
+  // Invoke inside the original click, without nextTick/await before audio
+  // activation. Transport-specific status reflects real initialization.
+  const transport = client;
+  void transport.setAudioEnabled(!audioEnabled.value).catch(error => {
+    if (client === transport) audioPlayback.value = {
+      state: 'error', message: error instanceof Error ? error.message : '音频播放失败',
+    };
+  });
 }
 
-function onRemoteStream(event: Event): void {
-  const stream = (event as CustomEvent<MediaStream>).detail;
+function onRemoteStream(stream: MediaStream): void {
   if (remoteVideo.value) remoteVideo.value.srcObject = stream;
   if (backdropVideo.value) backdropVideo.value.srcObject = stream;
 }
@@ -309,6 +327,7 @@ function onVideoReady(): void {
 
 function enterAuthenticatedSession(session: AuthSession): void {
   // Authentication controls page access; device discovery must not delay it.
+  disposed = false;
   authenticated.value = true;
   role.value = session.role;
   username.value = session.username;
@@ -328,6 +347,7 @@ async function loadUserDevices(): Promise<void> {
     const response = await fetch(apiUrl('devices'), { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error(`读取授权设备失败 (${response.status})`);
     const result = await response.json() as { devices: AndroidDevice[]; defaultDeviceId: string };
+    if (!authenticated.value || page.value !== 'devices') return;
     defaultDeviceId.value = result.defaultDeviceId || '';
 
     // Preserve the existing behavior: a configured default device opens automatically.
@@ -373,54 +393,44 @@ async function enterDevice(serial: string): Promise<void> {
   }
 }
 
-async function returnToAdmin(): Promise<void> {
+async function stopRemote(): Promise<void> {
+  ++remoteGeneration;
   if (devicePollTimer !== undefined) window.clearInterval(devicePollTimer);
   devicePollTimer = undefined;
-  decoder?.close(); decoder = undefined;
-  audioEnabled.value = false;
+  deviceConnectPromise = undefined;
+  showKeyboard.value = false;
+  activePointers.clear();
+  decoder?.close();
+  decoder = undefined;
+  const transport = client;
+  client = undefined;
+  audioPlayback.value = { state: 'off' };
   audioAvailable.value = false;
-  await client?.disconnect(); client = undefined;
-  page.value = 'admin';
+  lastConnectAttempt = 0;
+  await transport?.disconnect().catch(error => console.warn('[transport] disconnect failed', error));
 }
 
-async function returnToDevices(): Promise<void> {
-  if (devicePollTimer !== undefined) window.clearInterval(devicePollTimer);
-  devicePollTimer = undefined;
-  decoder?.close(); decoder = undefined;
-  audioEnabled.value = false;
-  audioAvailable.value = false;
-  await client?.disconnect(); client = undefined;
-  page.value = 'devices';
+async function returnToMenu(): Promise<void> {
+  await stopRemote();
+  page.value = role.value === 'admin' ? 'admin' : 'devices';
 }
 
 async function signOut(): Promise<void> {
   try {
     await logout();
   } finally {
+    disposed = true;
+    await stopRemote();
     authenticated.value = false;
     role.value = ''; username.value = ''; page.value = 'login';
-    disposed = true;
-    if (devicePollTimer !== undefined) window.clearInterval(devicePollTimer);
-    decoder?.close();
-    await client?.disconnect();
-    client = undefined;
   }
 }
 
-onMounted(() => {
-  window.addEventListener('remote-video-stream', onRemoteStream);
-  window.addEventListener('remote-audio-stream', onRemoteAudioStream);
-  void checkAuthentication();
-});
-
+onMounted(() => { void checkAuthentication(); });
 onBeforeUnmount(() => {
   disposed = true;
-  window.removeEventListener('remote-video-stream', onRemoteStream);
-  window.removeEventListener('remote-audio-stream', onRemoteAudioStream);
-  if (devicePollTimer !== undefined) window.clearInterval(devicePollTimer);
-  decoder?.close();
   // Closing a browser subscription must never stop the backend Scrcpy session.
-  void client?.disconnect();
+  void stopRemote();
 });
 </script>
 
@@ -430,7 +440,7 @@ onBeforeUnmount(() => {
     <Login v-if="!authenticated" @authenticated="onAuthenticated" />
     <AdminDashboard v-else-if="page === 'admin'" :username="username" @select="enterDevice" @logout="signOut" />
     <DeviceSelector v-else-if="page === 'devices'" :username="username" :default-device-id="defaultDeviceId" @select="enterDevice" @logout="signOut" />
-    <main v-else-if="page === 'remote'" class="remote" :class="`transport-${transportName}`">
+    <main v-else-if="page === 'remote'" class="remote" :class="[`transport-${transportName}`, { 'remote-mobile': mobile }]" :style="viewportStyle">
       <section class="screen-stage">
         <video ref="backdropVideo" class="screen-backdrop" autoplay playsinline muted />
         <canvas ref="backdropCanvas" class="screen-backdrop-canvas" aria-hidden="true" />
@@ -438,18 +448,19 @@ onBeforeUnmount(() => {
         <canvas ref="canvas" class="screen-foreground screen-input"
           @pointerdown="event => pointer(event, 'down')" @pointermove="event => pointer(event, 'move')"
           @pointerup="event => pointer(event, 'up')" @pointercancel="event => pointer(event, 'cancel')" />
+        <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" @send="sendText" @close="showKeyboard = false" />
       </section>
-      <audio ref="remoteAudio" autoplay playsinline :muted="!audioEnabled" />
-      <header class="remote-header">
-        <div class="remote-brand"><strong>DroidCast</strong><span class="connection-state">{{ status }}</span></div>
-        <div class="remote-actions">
-          <button type="button" class="audio-trigger" :aria-pressed="audioEnabled" :disabled="!audioAvailable" @click="toggleAudio">{{ !audioAvailable ? '声音不可用' : audioEnabled ? '关闭声音' : '开启声音' }}</button>
-          <button class="header-trigger" type="button" @click="role === 'admin' ? returnToAdmin() : returnToDevices()">{{ role === 'admin' ? '管理后台' : '设备列表' }}</button>
-          <button class="header-trigger logout-trigger" type="button" @click="signOut">退出</button>
-        </div>
-      </header>
-      <form v-if="showKeyboard" class="keyboard-panel" @submit.prevent="sendText"><input v-model="keyboardText" autofocus autocomplete="off" placeholder="输入要发送到 Android 的文字" /><button type="submit" :disabled="!keyboardText">发送</button><button type="button" @click="showKeyboard = false">关闭</button></form>
-      <AssistiveTouch @control="control" />
+      <audio ref="remoteAudio" playsinline muted />
+      <RemoteHeader :status="status" :audio-status="audioStatus" :audio-label="audioLabel"
+        :audio-enabled="audioEnabled" :audio-available="audioAvailable" :return-label="returnLabel"
+        @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />
+      <AssistiveTouch :mobile="mobile" :keyboard-open="showKeyboard" :status="status"
+        :audio-status="audioStatus" :audio-label="audioLabel" :audio-enabled="audioEnabled"
+        :audio-available="audioAvailable" :return-label="returnLabel" :fullscreen-available="fullscreenAvailable"
+        @control="control" @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />
+      <div v-if="mobile && audioPlayback.state === 'error'" class="remote-audio-error" role="alert">
+        {{ audioStatus }} <button type="button" aria-label="关闭音频提示" @click="audioPlayback = { state: 'off' }">×</button>
+      </div>
     </main>
   </template>
 </template>
