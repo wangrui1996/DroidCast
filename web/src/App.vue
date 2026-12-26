@@ -38,6 +38,7 @@ interface ServiceConfig {
   deviceEnabled: boolean;
 }
 
+const remoteStage = ref<HTMLElement>();
 const canvas = ref<HTMLCanvasElement>();
 const remoteVideo = ref<HTMLVideoElement>();
 const backdropVideo = ref<HTMLVideoElement>();
@@ -57,7 +58,7 @@ const transportName = ref<TransportKind>('websocket');
 const showKeyboard = ref(false);
 const keyboardPanel = ref<InstanceType<typeof KeyboardPanel>>();
 const isRemote = computed(() => page.value === 'remote');
-const { mobile, style: viewportStyle } = useVisualViewport(isRemote, showKeyboard);
+const { mobile, style: viewportStyle } = useVisualViewport(isRemote, showKeyboard, remoteStage);
 const audioEnabled = computed(() => ['starting', 'waiting', 'playing'].includes(audioPlayback.value.state));
 const audioLabel = computed(() => !audioAvailable.value ? '声音不可用' : audioEnabled.value ? '关闭声音' : '开启声音');
 const audioStatus = computed(() => {
@@ -353,10 +354,7 @@ async function loadUserDevices(): Promise<void> {
     // Preserve the existing behavior: a configured default device opens automatically.
     const defaultDevice = result.devices.find(device => device.serial === defaultDeviceId.value);
     if (defaultDevice) {
-      selectedDeviceSerial.value = defaultDevice.serial;
-      page.value = 'remote';
-      await nextTick();
-      await start(defaultDevice.serial);
+      await enterDevice(defaultDevice.serial);
     }
   } catch (error) {
     status.value = error instanceof Error ? error.message : '读取设备列表失败';
@@ -383,9 +381,16 @@ function onAuthenticated(session: AuthSession): void {
 }
 
 async function enterDevice(serial: string): Promise<void> {
+  // Release focus left by the previous page (e.g. the login keyboard).
+  if (mobile.value && document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
   selectedDeviceSerial.value = serial;
   page.value = 'remote';
   await nextTick();
+  // The projection locks document scrolling. Reset the previous page's
+  // scroll position only after the new DOM and scroll lock are in place.
+  if (mobile.value) window.scrollTo(0, 0);
   if (!client) await start(serial);
   else {
     try { await connectDevice(serial); }
@@ -440,7 +445,9 @@ onBeforeUnmount(() => {
     <Login v-if="!authenticated" @authenticated="onAuthenticated" />
     <AdminDashboard v-else-if="page === 'admin'" :username="username" @select="enterDevice" @logout="signOut" />
     <DeviceSelector v-else-if="page === 'devices'" :username="username" :default-device-id="defaultDeviceId" @select="enterDevice" @logout="signOut" />
-    <main v-else-if="page === 'remote'" class="remote" :class="[`transport-${transportName}`, { 'remote-mobile': mobile }]" :style="viewportStyle">
+    <main v-else-if="page === 'remote'" ref="remoteStage" class="remote"
+      :class="[`transport-${transportName}`, { 'remote-mobile': mobile, 'remote-keyboard-active': !!viewportStyle }]"
+      :style="viewportStyle">
       <section class="screen-stage">
         <video ref="backdropVideo" class="screen-backdrop" autoplay playsinline muted />
         <canvas ref="backdropCanvas" class="screen-backdrop-canvas" aria-hidden="true" />

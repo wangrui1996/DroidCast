@@ -39,7 +39,10 @@ button { font: inherit }
 /* Mobile: the only persistent UI is the projection and a draggable button.
    The projection stays at its pre-keyboard height; only the input overlay
    follows the bottom of the real visual viewport. */
-.remote-mobile { inset: auto; left: var(--remote-left, 0px); top: var(--remote-top, 0px); width: var(--remote-width, 100%); height: var(--remote-stage-height, 100dvh) }
+/* Initial/normal sizing is entirely CSS-driven; only a remote keyboard
+   session opts in to the measured projection geometry. */
+.remote-mobile { inset: 0; width: 100%; height: 100dvh }
+.remote-mobile.remote-keyboard-active { inset: auto; left: var(--remote-left, 0px); top: var(--remote-top, 0px); width: var(--remote-width, 100%); height: var(--remote-stage-height, 100dvh) }
 .remote-mobile .remote-header, .remote-mobile .desktop-controls { display: none }
 .remote-mobile .screen-stage { inset: 0; min-width: 0; min-height: 0 }
 .remote-mobile .keyboard-panel { bottom: calc(var(--remote-keyboard-offset, 0px) + max(8px, env(safe-area-inset-bottom))); width: min(460px, calc(100% - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right)))); padding: 8px; gap: 6px }

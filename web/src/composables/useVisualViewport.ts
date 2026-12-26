@@ -1,72 +1,116 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
 
 const MOBILE_QUERY = '(max-width: 767px), (hover: none) and (pointer: coarse)';
+const KEYBOARD_DISMISS_TIMEOUT = 600;
 
-/** Keep the projection dimensions stable while the on-screen keyboard shrinks
- * the visual viewport. Only the overlay position follows the visible area. */
-export function useVisualViewport(active: Readonly<Ref<boolean>>, inputOpen: Readonly<Ref<boolean>>) {
+interface StageSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Normal projection is sized exclusively by CSS (100dvh). Capture its actual
+ * rendered size only when opening the remote keyboard, so a stale visual
+ * viewport from login/device selection can never pin the initial projection.
+ */
+export function useVisualViewport(
+  active: Readonly<Ref<boolean>>,
+  inputOpen: Readonly<Ref<boolean>>,
+  stage: Readonly<Ref<HTMLElement | undefined>>,
+) {
   const media = window.matchMedia(MOBILE_QUERY);
   const mobile = ref(media.matches);
-  const viewport = ref({ left: 0, top: 0, width: 0, height: 0, stageHeight: 0 });
-  let baselineWidth = 0;
-  let baselineHeight = 0;
+  const style = ref<Record<string, string>>();
+  let baseline: StageSize | undefined;
   let dismissalTimer: number | undefined;
-  let dismissing = false;
+
+  function clearKeyboardLayout() {
+    if (dismissalTimer !== undefined) window.clearTimeout(dismissalTimer);
+    dismissalTimer = undefined;
+    baseline = undefined;
+    style.value = undefined;
+  }
+
+  function captureStage(): StageSize {
+    const rect = stage.value?.getBoundingClientRect();
+    return {
+      width: rect?.width || document.documentElement.clientWidth,
+      height: rect?.height || window.innerHeight,
+    };
+  }
 
   function update() {
     mobile.value = media.matches;
     if (!active.value || !mobile.value) {
-      baselineWidth = baselineHeight = 0;
-      dismissing = false;
+      clearKeyboardLayout();
       return;
     }
+    // No visualViewport measurements or pixel overrides during normal
+    // projection: CSS reacts to browser chrome and page layout automatically.
+    if (!inputOpen.value && dismissalTimer === undefined) {
+      clearKeyboardLayout();
+      return;
+    }
+
+    if (!baseline) baseline = captureStage();
     const visual = window.visualViewport;
     // Do not counteract intentional pinch zoom.
     const unscaled = !visual || Math.abs(visual.scale - 1) < 0.02;
-    const width = unscaled && visual ? visual.width : document.documentElement.clientWidth;
+    const layoutWidth = document.documentElement.clientWidth;
+    const width = unscaled && visual ? visual.width : layoutWidth;
     const height = unscaled && visual ? visual.height : window.innerHeight;
+    const left = unscaled ? visual?.offsetLeft ?? 0 : 0;
+    const top = unscaled ? visual?.offsetTop ?? 0 : 0;
     if (!width || !height) return;
-    const orientationChanged = Math.abs(baselineWidth - width) > 48;
-    if (dismissing && height >= baselineHeight - 2) dismissing = false;
-    if (!baselineHeight || (!inputOpen.value && !dismissing) || orientationChanged) {
-      baselineWidth = width;
-      baselineHeight = height;
-    } else {
-      baselineHeight = Math.max(baselineHeight, height);
+
+    // A rotated layout needs a new baseline, not the dimensions of the
+    // previous orientation. During dismissal CSS can take over immediately.
+    if (Math.abs(baseline.width - layoutWidth) > 48) {
+      if (!inputOpen.value) {
+        clearKeyboardLayout();
+        return;
+      }
+      baseline = { width: layoutWidth, height: window.innerHeight };
     }
 
-    viewport.value = {
-      left: unscaled ? visual?.offsetLeft ?? 0 : 0,
-      top: unscaled ? visual?.offsetTop ?? 0 : 0,
-      width,
-      height,
-      stageHeight: Math.max(height, baselineHeight),
+    if (!inputOpen.value && height >= baseline.height - 2 &&
+        Math.abs(left) < 2 && Math.abs(top) < 2) {
+      clearKeyboardLayout();
+      return;
+    }
+
+    const stageHeight = Math.max(baseline.height, height);
+    style.value = {
+      '--remote-left': `${left}px`,
+      '--remote-top': `${top}px`,
+      '--remote-width': `${baseline.width}px`,
+      '--remote-stage-height': `${stageHeight}px`,
+      '--remote-keyboard-offset': `${Math.max(0, stageHeight - height)}px`,
     };
   }
 
-  const style = computed(() => {
-    if (!active.value || !mobile.value || !viewport.value.width) return undefined;
-    const value = viewport.value;
-    return {
-      '--remote-left': `${value.left}px`,
-      '--remote-top': `${value.top}px`,
-      '--remote-width': `${value.width}px`,
-      '--remote-stage-height': `${value.stageHeight}px`,
-      '--remote-keyboard-offset': `${Math.max(0, value.stageHeight - value.height)}px`,
-    };
-  });
-
-  watch(active, update, { flush: 'sync' });
+  // Switching pages only clears transient keyboard state. It never samples
+  // the visual viewport before Vue mounts the new projection DOM.
+  watch(active, clearKeyboardLayout, { flush: 'sync' });
   watch(inputOpen, (open, previous) => {
     if (dismissalTimer !== undefined) window.clearTimeout(dismissalTimer);
-    dismissing = previous && !open && active.value;
-    if (dismissing) {
-      // Soft keyboard dismissal animates after blur. Keep the stage stable
-      // until the visual viewport returns, with a timeout for other resizes.
-      dismissalTimer = window.setTimeout(() => { dismissing = false; update(); }, 600);
+    dismissalTimer = undefined;
+    if (!active.value || !mobile.value) {
+      clearKeyboardLayout();
+      return;
+    }
+    if (open) {
+      // Synchronous capture: the caller focuses the input immediately after
+      // setting inputOpen, before the browser can shrink the viewport.
+      if (!baseline) baseline = captureStage();
+    } else if (previous && baseline) {
+      // Keep the projection fixed during the keyboard closing animation.
+      // If browser chrome changes too, the timeout hands sizing back to CSS.
+      dismissalTimer = window.setTimeout(clearKeyboardLayout, KEYBOARD_DISMISS_TIMEOUT);
     }
     update();
   }, { flush: 'sync' });
+
   onMounted(() => {
     media.addEventListener('change', update);
     window.addEventListener('resize', update);
@@ -75,7 +119,7 @@ export function useVisualViewport(active: Readonly<Ref<boolean>>, inputOpen: Rea
     update();
   });
   onBeforeUnmount(() => {
-    if (dismissalTimer !== undefined) window.clearTimeout(dismissalTimer);
+    clearKeyboardLayout();
     media.removeEventListener('change', update);
     window.removeEventListener('resize', update);
     window.visualViewport?.removeEventListener('resize', update);
