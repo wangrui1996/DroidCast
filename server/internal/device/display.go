@@ -120,6 +120,10 @@ func (m *Manager) tryAutoUnlock(ctx context.Context, serial, deviceID string) {
 	if m.unlocker == nil || deviceID == "" {
 		return
 	}
+	// Do not send a PIN to a transport whose identity has changed.
+	if !m.verifySelector(ctx, serial, deviceID) {
+		return
+	}
 	unlockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := m.unlocker.CheckAndUnlock(unlockCtx, serial, deviceID); err != nil && ctx.Err() == nil {

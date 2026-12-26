@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
-	"sort"
 	"strings"
 	"time"
 
@@ -464,7 +463,7 @@ func (s *Store) DefaultDevice(ctx context.Context, userID int64, out *string) er
 }
 
 // SaveWirelessDevice persists a TCP ADB endpoint discovered through an
-// authorized USB connection. The TCP serial is the stable reconnect target.
+// authorized USB connection. The address is a reconnect hint, not a physical identity.
 func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error {
 	if strings.TrimSpace(d.AndroidSerial) == "" || strings.TrimSpace(d.TCPSerial) == "" || strings.TrimSpace(d.USBSerial) == "" || d.Port < 1 || d.Port > 65535 {
 		return errors.New("invalid wireless device configuration")
@@ -475,6 +474,10 @@ func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error 
 	}
 	defer tx.Rollback()
 
+	// Keep only the newest reconnect endpoint for this physical device.
+	if _, err = tx.ExecContext(ctx, "DELETE FROM wireless_devices WHERE android_serial=? AND tcp_serial<>?", d.AndroidSerial, d.TCPSerial); err != nil {
+		return err
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO wireless_devices(tcp_serial, usb_serial, android_serial, ip_address, port, created_at)
@@ -490,22 +493,16 @@ func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error 
 		return err
 	}
 
-	// Grants and default-device preferences use Android's stable ro.serialno,
-	// never the transient USB serial or IP:port ADB endpoint.
-	for _, oldID := range []string{d.USBSerial, d.TCPSerial} {
-		if oldID == d.AndroidSerial {
-			continue
-		}
-		if err := migrateDeviceID(ctx, tx, oldID, d.AndroidSerial); err != nil {
-			return err
-		}
-	}
+	// Reconnection addresses are not evidence of ownership of legacy
+	// endpoint-keyed settings. Never migrate grants, PINs or quality settings
+	// on the basis of a current USB serial or IP address.
+
 	return tx.Commit()
 }
 
 // ListWirelessDevices returns the saved TCP ADB endpoints for startup recovery.
 func (s *Store) ListWirelessDevices(ctx context.Context) ([]WirelessDevice, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT tcp_serial, usb_serial, android_serial, ip_address, port, created_at FROM wireless_devices ORDER BY tcp_serial`)
+	rows, err := s.db.QueryContext(ctx, `SELECT tcp_serial, usb_serial, android_serial, ip_address, port, created_at FROM wireless_devices ORDER BY created_at, tcp_serial`)
 	if err != nil {
 		return nil, err
 	}
@@ -521,36 +518,6 @@ func (s *Store) ListWirelessDevices(ctx context.Context) ([]WirelessDevice, erro
 		result = append(result, d)
 	}
 	return result, rows.Err()
-}
-
-// MigrateDeviceIDs replaces legacy ADB endpoint identifiers with verified
-// Android physical serials while preserving user grants and default devices.
-func (s *Store) MigrateDeviceIDs(ctx context.Context, aliases map[string]string) error {
-	if len(aliases) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	keys := make([]string, 0, len(aliases))
-	for oldID := range aliases {
-		keys = append(keys, oldID)
-	}
-	sort.Strings(keys)
-	for _, oldID := range keys {
-		newID := aliases[oldID]
-		oldID, newID = strings.TrimSpace(oldID), strings.TrimSpace(newID)
-		if oldID == "" || newID == "" || oldID == newID {
-			continue
-		}
-		if err := migrateDeviceID(ctx, tx, oldID, newID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }
 
 // SetUserActive changes a user's login permission without touching profile or device grants.

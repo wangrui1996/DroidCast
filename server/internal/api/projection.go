@@ -71,6 +71,7 @@ func (s *Server) checkProjectionIdle(now time.Time) {
 	defer s.projectionMu.Unlock()
 	snap := s.deviceManager.Status()
 	if snap.Status == device.StateConnecting {
+		s.projectionDeadline = now.Add(projectionJoinTimeout)
 		return
 	}
 	if !snap.Connected {
@@ -79,6 +80,12 @@ func (s *Server) checkProjectionIdle(now time.Time) {
 		}
 		s.projectionDeadline = time.Time{}
 		return
+	}
+	// Reset the join grace after a capture restart (including USB/TCP
+	// failover). Scrcpy resets video cache and may drop existing subscriptions.
+	if snap.CaptureGeneration != s.projectionGeneration {
+		s.projectionGeneration = snap.CaptureGeneration
+		s.projectionDeadline = now.Add(projectionJoinTimeout)
 	}
 	if !snap.ScrcpyRunning && s.transport != nil {
 		s.transport.DropSubscribers()

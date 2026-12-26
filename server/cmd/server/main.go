@@ -95,22 +95,6 @@ func main() {
 	if err := devices.Start(ctx); err != nil {
 		log.Fatalf("start device manager: %v", err)
 	}
-	// When a TCP-only endpoint exposes its Android serial, migrate any
-	// previous grants/defaults keyed by the endpoint IP:port to that identity.
-	deviceAliases := make(map[string]string)
-	for _, d := range devices.Status().Devices {
-		if !d.IdentityVerified || d.Serial == "" {
-			continue
-		}
-		for _, alias := range []string{d.ActiveSerial, d.USBSerial, d.TCPSerial} {
-			if alias != "" && alias != d.Serial {
-				deviceAliases[alias] = d.Serial
-			}
-		}
-	}
-	if err := accountStore.MigrateDeviceIDs(ctx, deviceAliases); err != nil {
-		log.Fatalf("migrate verified device identities: %v", err)
-	}
 
 	app := api.New(cfg, t, devices, runtimeSettings, accountStore)
 	app.SetADBKeys(keys, devices.RestartADB)

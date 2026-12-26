@@ -14,10 +14,6 @@ type adminDevice struct {
 }
 
 func (s *Server) writeAdminDevices(w http.ResponseWriter, r *http.Request) {
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
 	ignored, err := s.accounts.ListIgnoredDevices(r.Context())
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "读取设备展示配置失败"})
@@ -71,10 +67,6 @@ func (s *Server) handleAdminDevicePreferences(w http.ResponseWriter, r *http.Req
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil || req.Ignored == nil || decoder.Decode(new(any)) != io.EOF {
 		writeJSON(w, 400, map[string]string{"error": "ignored 必须为布尔值"})
-		return
-	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "同步设备身份失败"})
 		return
 	}
 	known := false

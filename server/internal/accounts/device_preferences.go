@@ -2,7 +2,6 @@ package accounts
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
 )
@@ -35,26 +34,5 @@ func (s *Store) SetDeviceIgnored(ctx context.Context, deviceID string, ignored b
 		value = 1
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO device_preferences(device_id,ignored) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET ignored=excluded.ignored`, deviceID, value)
-	return err
-}
-
-// migrateDeviceID is shared by explicit wireless mapping and identity discovery.
-// An existing canonical preference (including false) takes precedence.
-func migrateDeviceID(ctx context.Context, tx *sql.Tx, oldID, newID string) error {
-	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO user_devices(user_id, device_id, created_at)
-		SELECT user_id, ?, created_at FROM user_devices WHERE device_id=?`, newID, oldID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM user_devices WHERE device_id=?`, oldID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE users SET default_device_id=? WHERE default_device_id=?`, newID, oldID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO device_preferences(device_id,ignored) SELECT ?,ignored FROM device_preferences WHERE device_id=?`, newID, oldID); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM device_preferences WHERE device_id=?`, oldID)
 	return err
 }

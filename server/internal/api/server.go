@@ -44,6 +44,7 @@ type Server struct {
 	projectionMu         sync.Mutex
 	projectionAdmissions int
 	projectionDeadline   time.Time
+	projectionGeneration uint64
 }
 
 func New(cfg config.Config, t transport.Server, manager device.HTTPManager, runtimeSettings *settings.Manager, accountStore *accounts.Store) *Server {
@@ -415,20 +416,25 @@ func (s *Server) defaultDeviceForSession(r *http.Request, sess auth.Session) str
 func (s *Server) accountsDefault(ctx context.Context, id int64, out *string) error {
 	return s.accounts.DefaultDevice(ctx, id, out)
 }
-func (s *Server) syncVerifiedDeviceIDs(ctx context.Context) error {
-	snapshot := s.deviceManager.Status()
-	aliases := make(map[string]string)
-	for _, d := range snapshot.Devices {
-		if !d.IdentityVerified || d.Serial == "" {
-			continue
-		}
-		for _, alias := range []string{d.ActiveSerial, d.USBSerial, d.TCPSerial} {
-			if alias != "" && alias != d.Serial {
-				aliases[alias] = d.Serial
-			}
+
+// verifiedDevice returns only current physical identities. A diagnostic
+// endpoint is never a grant target, even if an old DB row matches it.
+func verifiedDevice(devices []adb.Device, id string) bool {
+	for _, d := range devices {
+		if d.Serial == id && d.IdentityVerified {
+			return true
 		}
 	}
-	return s.accounts.MigrateDeviceIDs(ctx, aliases)
+	return false
+}
+
+func connectableDevice(devices []adb.Device, id string) bool {
+	for _, d := range devices {
+		if d.Serial == id && d.IdentityVerified && d.State == "device" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
@@ -439,13 +445,9 @@ func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
 			return
 		}
 		if sess.Role != "admin" {
-			if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-				return
-			}
 			snap := s.deviceManager.Status()
 			id, _ := strconv.ParseInt(sess.UserID, 10, 64)
-			if snap.DeviceID == "" || !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
+			if snap.DeviceID == "" || !connectableDevice(snap.Devices, snap.DeviceID) || !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "device access denied"})
 				return
 			}
@@ -469,10 +471,6 @@ func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
 func (s *Server) handleUserDevices(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
 		return
 	}
 	sess, _ := sessionFromRequest(r)
@@ -499,10 +497,15 @@ func (s *Server) authorizedDevices(ctx context.Context, userID int64, detected [
 	}
 	bySerial := make(map[string]adb.Device, len(detected))
 	for _, d := range detected {
-		bySerial[d.Serial] = d
+		if d.IdentityVerified {
+			bySerial[d.Serial] = d
+		}
 	}
 	result := make([]adb.Device, 0, len(ids))
 	for _, id := range ids {
+		if strings.Contains(id, ":") {
+			continue
+		}
 		if d, ok := bySerial[id]; ok {
 			result = append(result, d)
 		} else {
@@ -627,6 +630,11 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid request"})
+		return
+	}
+	req.Serial = strings.TrimSpace(req.Serial)
+	if !connectableDevice(s.deviceManager.Status().Devices, req.Serial) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "设备不存在或设备身份尚未验证"})
 		return
 	}
 	sess, _ := sessionFromRequest(r)
@@ -768,13 +776,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 
 	// PINs are bound to verified physical Android identities, not transient
 	// USB/TCP ADB endpoint names.
-	knownDevice := false
-	for _, item := range s.deviceManager.Status().Devices {
-		if item.Serial == deviceID && item.IdentityVerified {
-			knownDevice = true
-			break
-		}
-	}
+	knownDevice := verifiedDevice(s.deviceManager.Status().Devices, deviceID)
 	if !knownDevice {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "设备不存在或设备身份尚未验证"})
 		return
@@ -926,20 +928,11 @@ func (s *Server) handleAdminEnableTCP(w http.ResponseWriter, r *http.Request) {
 	}); ok {
 		targetAdder.AddReconnectTarget(connection)
 	}
-	if scanner, ok := s.deviceManager.(interface{ Scan(context.Context) error }); ok {
-		if err := scanner.Scan(r.Context()); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "TCP ADB 已启用并保存映射，但刷新设备列表失败: " + err.Error()})
-			return
-		}
-	}
+
 	writeJSON(w, http.StatusOK, connection)
 }
 
 func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
 	switch r.Method {
 	case http.MethodGet:
 		users, err := s.accounts.ListUsers(r.Context())
@@ -1044,10 +1037,6 @@ func (s *Server) handleAdminUserDevices(w http.ResponseWriter, r *http.Request) 
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
 	var req struct {
 		Devices []string `json:"devices"`
 	}
@@ -1057,7 +1046,9 @@ func (s *Server) handleAdminUserDevices(w http.ResponseWriter, r *http.Request) 
 	}
 	available := map[string]bool{}
 	for _, d := range s.deviceManager.Status().Devices {
-		available[d.Serial] = true
+		if d.IdentityVerified {
+			available[d.Serial] = true
+		}
 	}
 	for _, d := range req.Devices {
 		if !available[d] {
