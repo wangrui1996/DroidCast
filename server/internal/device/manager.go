@@ -23,8 +23,6 @@ type Scrcpy interface {
 }
 
 type Manager struct {
-	hideInput       func(bool)
-	resuming        func() bool
 	discovery       discoveryState
 	adb             adb.Client
 	scrcpy          Scrcpy

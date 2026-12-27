@@ -30,6 +30,14 @@ func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) R
 	}
 	miui := p.Strategy == StrategyXiaomiMIUI
 	s, err := e.inspect(ctx, t.Serial, power, miui)
+	// During wake a single snapshot may still describe the previous frame.
+	// Retry observations only, before acquiring control or sending any keys.
+	if err != nil || s.lock == lockUnknown || s.lock == lockUnlocked || !s.clear || !s.secure {
+		if waitContext(ctx, 250*time.Millisecond) != nil {
+			return Result{Failed, "timeout"}
+		}
+		s, err = e.inspect(ctx, t.Serial, Unknown, miui)
+	}
 	if err != nil || s.lock == lockUnknown {
 		return Result{Failed, "state_unknown"}
 	}
@@ -69,7 +77,14 @@ func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) R
 	}
 	// prepare already observed the current panel. Refresh after identity
 	// validation, before the durable reservation. Leave time for verification.
-	if !t.Valid(ctx) || e.panel(ctx, t, miui) != ready {
+	if !t.Valid(ctx) {
+		return Result{Failed, "session_changed"}
+	}
+	switch e.panel(ctx, t, miui) {
+	case dismissed:
+		return Result{Status: Unlocked}
+	case ready:
+	default:
 		return Result{Failed, "panel_changed"}
 	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 9*time.Second {

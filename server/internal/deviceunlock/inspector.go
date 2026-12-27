@@ -40,13 +40,11 @@ func (s androidState) interactive() bool {
 }
 
 var (
-	wakeRE     = regexp.MustCompile(`(?im)^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing)\b`)
-	displayRE  = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=(ON|OFF)\b`)
-	sectionRE  = regexp.MustCompile(`(?i)^Keyguard(?:ServiceDelegate|StateMonitor)\b`)
-	showingRE  = regexp.MustCompile(`(?i)^(?:mIsShowing|isKeyguardShowing|mKeyguardShowing|mShowing|showing)\s*[:=]\s*(true|false)\b`)
-	secureRE   = regexp.MustCompile(`(?i)^(?:secure|mIsSecure|mSecure|isSecure)\s*[:=]\s*(true|false)\b`)
-	occludedRE = regexp.MustCompile(`(?i)^(?:occluded|mOccluded|mIsOccluded)\s*[:=]\s*(true|false)\b`)
-	aodRE      = regexp.MustCompile(`(?im)^\s*(?:mDreamingLockscreen|mAodShowing|isAodShowing)\s*[:=]\s*(true|false)\b`)
+	wakeRE        = regexp.MustCompile(`(?im)^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing)\b`)
+	displayRE     = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=(ON|OFF)\b`)
+	sectionRE     = regexp.MustCompile(`(?i)^Keyguard(?:ServiceDelegate|StateMonitor)\b`)
+	policyFieldRE = regexp.MustCompile(`(?i)(?:^|[\s,{])((?:mIsShowing|isKeyguardShowing|mKeyguardShowing|mShowing|showing)|(?:secure|mIsSecure|mSecure|isSecure)|(?:occluded|mOccluded|mIsOccluded))\s*[:=]\s*(true|false)\b`)
+	aodRE         = regexp.MustCompile(`(?im)^\s*(?:mDreamingLockscreen|mAodShowing|isAodShowing)\s*[:=]\s*(true|false)\b`)
 )
 
 func ParsePower(s string) Power {
@@ -90,22 +88,23 @@ func parsePolicy(policy string) androidState {
 			if indent < 0 || depth < indent {
 				indent = depth
 			}
-			continue
-		}
-		if depth <= indent {
+		} else if depth <= indent {
 			indent = -1
 		}
 		if indent < 0 {
 			continue
 		}
-		if m := showingRE.FindStringSubmatch(v); m != nil {
-			showing.add(m[1])
-		}
-		if m := secureRE.FindStringSubmatch(v); m != nil {
-			secure.add(m[1])
-		}
-		if m := occludedRE.FindStringSubmatch(v); m != nil {
-			occluded.add(m[1])
+		// OEM dumps may pack multiple fields on a single line.
+		for _, m := range policyFieldRE.FindAllStringSubmatch(v, -1) {
+			key := strings.ToLower(m[1])
+			switch {
+			case strings.HasSuffix(key, "showing"):
+				showing.add(m[2])
+			case strings.HasSuffix(key, "secure"):
+				secure.add(m[2])
+			default:
+				occluded.add(m[2])
+			}
 		}
 	}
 	s := androidState{secure: secure == 1, clear: occluded == 2}
@@ -185,7 +184,8 @@ func (e *Executor) waitFor(ctx context.Context, serial string, miui bool, d time
 	defer cancel()
 	for {
 		s, err := e.inspect(c, serial, Unknown, miui)
-		if err == nil && accept(s) && c.Err() == nil {
+		accepted := accept(s)
+		if err == nil && accepted && c.Err() == nil {
 			return s, nil
 		}
 		if err := waitContext(c, 250*time.Millisecond); err != nil {

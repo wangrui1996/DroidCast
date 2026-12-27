@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, nextTick, ref } from 'vue';
-import UnlockOverlay from './components/UnlockOverlay.vue';
 import { useDeviceUnlock, type ScreenState, type UnlockState } from './composables/useDeviceUnlock';
 import AssistiveTouch from './components/AssistiveTouch.vue';
 import KeyboardPanel from './components/KeyboardPanel.vue';
@@ -53,8 +52,9 @@ const remoteAudio = ref<HTMLAudioElement>();
 const audioPlayback = ref<AudioStatus>({ state: 'off' });
 const audioAvailable = ref(false);
 const status = ref('正在初始化');
-const unlock = useDeviceUnlock(event => client?.sendControl(event));
-const { visible, title, detail, busy, keypad, canRequest, submitting } = unlock;
+const unlock = useDeviceUnlock();
+const { busy, sensitive } = unlock;
+const displayStatus = computed(() => unlock.message.value || status.value);
 const authResolved = ref(false);
 const authenticated = ref(false);
 const role = ref('');
@@ -172,7 +172,6 @@ async function pollDevice(serial: string): Promise<void> {
     updateAudioAvailability(snapshot.audioAvailable === true);
     if (snapshot.deviceId === serial && snapshot.scrcpyRunning) {
       unlock.update(snapshot.screen, snapshot.unlock);
-      if (visible.value) showKeyboard.value = false;
     } else unlock.reset();
     if (snapshot.status === 'ready' && snapshot.scrcpyRunning && snapshot.deviceId === serial) return;
 
@@ -255,11 +254,10 @@ async function start(serial: string): Promise<void> {
 }
 
 function control(controlEvent: ControlEvent): void {
-  if (controlEvent.action === 'show_unlock') { unlock.reopen(); return; }
-  if (busy.value || keypad.value || submitting.value) return;
   if (controlEvent.type === 'system' && controlEvent.action === 'keyboard') {
     if (showKeyboard.value) showKeyboard.value = false;
     else {
+      if (busy.value || sensitive.value) client?.sendControl({ type: 'system', action: 'cancel_unlock' });
       showKeyboard.value = true;
       keyboardPanel.value?.focus();
     }
@@ -271,11 +269,11 @@ function control(controlEvent: ControlEvent): void {
     void operation?.catch(() => { status.value = '当前浏览器无法切换全屏'; });
     return;
   }
-  client?.sendControl(controlEvent);
+  if (!busy.value || controlEvent.action === 'power') client?.sendControl(controlEvent);
 }
 
 function sendText(text: string): void {
-  if (text && !visible.value) client?.sendControl({ type: 'text', text });
+  if (text && !busy.value) client?.sendControl({ type: 'text', text });
 }
 
 function pointer(event: PointerEvent, action: string): void {
@@ -464,15 +462,13 @@ onBeforeUnmount(() => {
         <canvas ref="canvas" class="screen-foreground screen-input" :style="frameStyle"
           @pointerdown="event => pointer(event, 'down')" @pointermove="event => pointer(event, 'move')"
           @pointerup="event => pointer(event, 'up')" @pointercancel="event => pointer(event, 'cancel')" />
-        <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" @send="sendText" @close="showKeyboard = false" />
+        <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" :sensitive="sensitive" :busy="busy" @send="sendText" @close="showKeyboard = false" />
       </section>
-      <UnlockOverlay v-if="visible" :title="title" :detail="detail" :busy="busy" :keypad="!!keypad"
-        :can-request="canRequest" :submitting="submitting" @request="unlock.takeOver" @hide="unlock.dismiss" @submit="unlock.submit" />
       <audio ref="remoteAudio" playsinline muted />
-      <RemoteHeader :status="status" :audio-status="audioStatus" :audio-label="audioLabel"
+      <RemoteHeader :status="displayStatus" :audio-status="audioStatus" :audio-label="audioLabel"
         :audio-enabled="audioEnabled" :audio-available="audioAvailable" :return-label="returnLabel"
         @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />
-      <AssistiveTouch :show-unlock="!visible && (unlock.screen.value?.lock === 'locked' || unlock.screen.value?.lock === 'unknown')" :mobile="mobile" :keyboard-open="showKeyboard" :status="status"
+      <AssistiveTouch :mobile="mobile" :keyboard-open="showKeyboard" :status="displayStatus"
         :audio-status="audioStatus" :audio-label="audioLabel" :audio-enabled="audioEnabled"
         :audio-available="audioAvailable" :return-label="returnLabel" :fullscreen-available="fullscreenAvailable"
         @control="control" @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />

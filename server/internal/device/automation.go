@@ -2,8 +2,6 @@ package device
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"log"
 	"strings"
 	"time"
@@ -17,12 +15,9 @@ import (
 // connection changes, and the API's projection admission lock.
 type displaySession struct {
 	screen                              u.Screen
-	observed                            time.Time
-	hidden, uncertain                   bool
-	boot                                string
+	uncertain                           bool
 	id, serial                          string
 	done, manual, exclusive, continuous bool
-	failures                            int
 	next, quietUntil                    time.Time
 	result                              u.Result
 	wake                                wakeDebounce
@@ -30,18 +25,11 @@ type displaySession struct {
 }
 type displayJob struct {
 	manual           bool
-	submit           func(u.Target, bool) u.Result
-	boot             string
 	id, serial       string
 	ctx              context.Context
 	cancel           context.CancelFunc
 	done, continuous bool
 	wake             wakeDebounce
-}
-
-func (m *Manager) SetInputPrivacy(f func(bool), resuming func() bool) {
-	m.hideInput = f
-	m.resuming = resuming
 }
 
 func (m *Manager) SetViewerCount(count func() int) { m.viewers = count }
@@ -53,16 +41,12 @@ func (m *Manager) startDisplay(serial, id string, handoff bool) {
 	if d.job != nil {
 		d.job.cancel()
 	}
-	if d.exclusive && m.hideInput != nil {
-		m.hideInput(false)
-	}
 	if !handoff || d.id != id {
 		*d = displaySession{id: id}
 	} else if d.exclusive {
 		d.result = u.Result{}
 	}
 	d.screen = u.Screen{}
-	d.hidden = false
 	d.serial = serial
 	d.job = nil
 	d.exclusive = false
@@ -89,14 +73,12 @@ func (m *Manager) UnlockChanged(id string) {
 	if d.job != nil {
 		d.job.cancel()
 	}
-	d.screen.Ticket = ""
-	if d.result.Reason == "result_unknown" && !d.exclusive {
+	if !d.exclusive {
 		d.uncertain = false
 	}
 	d.manual = false
 	d.done = false
 	d.continuous = false
-	d.failures = 0
 	d.result = u.Result{}
 	d.next = time.Time{}
 }
@@ -108,44 +90,10 @@ func (m *Manager) displayStatus(id string) (*u.Result, *u.Screen) {
 		return nil, nil
 	}
 	r, v := d.result, d.screen
-	v.VideoHidden = d.hidden
-	v.Resuming = m.resuming != nil && m.resuming()
-	v.ManualInputAvailable = d.canSubmit()
-	if !v.ManualInputAvailable {
-		v.Ticket = ""
-	}
 	if r.Status == "" {
 		return nil, &v
 	}
 	return &r, &v
-}
-
-func (d *displaySession) canSubmit() bool {
-	return d.manual && !d.exclusive && !d.uncertain && d.boot != "" && d.screen.Ticket != "" && d.screen.Panel == "pin" && time.Since(d.observed) < 10*time.Second
-}
-
-// Start a single bounded job. Transport callbacks have a two-second lifetime.
-// Session replacement, viewer loss and manual cancellation cancel this job.
-func (m *Manager) submitLocked(ev transport.ControlEvent, send transport.ControlHandler) {
-	d := &m.display
-	if !d.canSubmit() || ev.Action != d.screen.Ticket || !u.ValidPIN(ev.Text) || m.unlocker == nil {
-		return
-	}
-	if d.job != nil {
-		d.job.cancel()
-	}
-	c, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	j := &displayJob{id: d.id, serial: d.serial, ctx: c, cancel: cancel, manual: true, done: true, boot: d.boot}
-	j.submit = func(t u.Target, miui bool) u.Result {
-		return m.unlocker.Manual(c, t, ev.Text, miui, func(code int) error {
-			return send(c, transport.ControlEvent{Type: "key", KeyCode: code})
-		})
-	}
-	d.screen.Ticket = ""
-	d.exclusive = true
-	d.result = u.Result{Status: u.Preparing}
-	d.job = j
-	go m.runDisplay(j)
 }
 
 // Both transports use the same gate. A deliberate power/sleep action
@@ -155,21 +103,18 @@ func (m *Manager) ForwardControl(ctx context.Context, ev transport.ControlEvent,
 	d := &m.display
 	power := ev.Type == "system" && ev.Action == "power" || ev.Type == "key" && (ev.KeyCode == 26 || ev.KeyCode == 223)
 	cancel := ev.Type == "system" && ev.Action == "cancel_unlock"
-	if ev.Type == "manual_pin" {
-		m.submitLocked(ev, send)
+	if ev.Type == "manual_pin" || (cancel && d.manual && !d.exclusive) {
 		m.displayMu.Unlock()
 		return nil
 	}
-	if cancel && d.manual && !d.exclusive {
-		m.displayMu.Unlock()
-		return nil
-	}
-	if power || cancel {
+	// A real gesture on a locked screen takes priority over pending automation.
+	takeover := !d.manual && !d.exclusive && (d.screen.Lock == "locked" || !d.done && d.screen.Lock != "unlocked") &&
+		(ev.Type == "text" || ev.Type == "pointer" && ev.Action == "down")
+	if power || cancel || takeover {
 		d.manual = true
 		if d.job != nil {
 			d.job.cancel()
 		}
-		d.screen.Ticket = ""
 		d.next = time.Time{}
 		d.result = u.Result{Status: "manual"}
 		if d.uncertain {
@@ -203,7 +148,7 @@ func (m *Manager) monitorDisplay(ctx context.Context) {
 				if d.job != nil {
 					d.job.cancel()
 				}
-			} else if d.job == nil && !now.Before(d.next) {
+			} else if d.job == nil && !now.Before(d.next) && (d.manual || !now.Before(d.quietUntil)) {
 				c, cancel := context.WithTimeout(ctx, 60*time.Second)
 				j := &displayJob{id: d.id, serial: d.serial, ctx: c, cancel: cancel, manual: d.manual, done: d.done, continuous: d.continuous, wake: d.wake}
 				d.job = j
@@ -223,16 +168,13 @@ func (m *Manager) runDisplay(j *displayJob) {
 	if d.job != j {
 		return
 	}
-	if d.exclusive && m.hideInput != nil {
-		m.hideInput(false)
-	}
-	d.hidden = false
 	d.job = nil
 	d.exclusive = false
 	if j.ctx.Err() == context.Canceled {
 		if d.uncertain {
+			d.manual = true
 			d.result = u.Result{Status: u.Suspended, Reason: "result_unknown"}
-		} else if !d.manual || j.submit != nil && d.result.Status == u.Preparing {
+		} else if !d.manual {
 			d.result = u.Result{}
 		}
 		return
@@ -241,12 +183,9 @@ func (m *Manager) runDisplay(j *displayJob) {
 	if d.screen.Lock == "locked" || d.screen.Lock == "unknown" {
 		delay = time.Second
 	}
-	if d.manual && d.screen.Panel == "pin" {
-		delay = 500 * time.Millisecond
-	}
 	if r.Status == u.Failed || r.Status == u.Suspended {
 		if d.screen.Lock == "unlocked" {
-			d.screen = u.Screen{Power: "awake", Lock: "unknown", Panel: "unknown"}
+			d.screen = u.Screen{Power: "awake", Lock: "unknown"}
 		}
 		delay = 300 * time.Millisecond
 	}
@@ -263,26 +202,26 @@ func (m *Manager) runDisplay(j *displayJob) {
 		return
 	}
 	if r.Status == u.Unlocked {
-		d.screen = u.Screen{Power: "awake", Lock: "unlocked", Panel: "unknown"}
+		d.screen = u.Screen{Power: "awake", Lock: "unlocked"}
 		d.uncertain = false
 	}
 	if r != d.result && (r.Status == u.Failed || r.Status == u.Suspended) {
 		log.Printf("[unlock] status=%s reason=%s", r.Status, r.Reason)
 	}
+	d.finish(r)
+}
+
+func (d *displaySession) finish(r u.Result) {
 	d.result = r
 	switch r.Status {
-	case u.Failed:
-		d.failures++
-		d.done = d.failures >= 2 || r.Reason == "unsupported_panel" || r.Reason == "panel_changed" || r.Reason == "claim_denied"
-		if d.done {
-			d.continuous = false
-		}
-	case u.Suspended, u.Disabled, u.Unlocked:
+	case u.Failed, u.Suspended:
+		// No automatic retry (including continuous mode) after a failed attempt.
+		d.manual, d.done, d.continuous = true, true, false
+	case u.Disabled, u.Unlocked:
 		if r.Status != u.Unlocked {
 			d.continuous = false
 		}
 		d.done = true
-		d.failures = 0
 	}
 }
 
@@ -337,10 +276,6 @@ func (m *Manager) unlockTarget(j *displayJob, boot string) u.Target {
 			if m.display.job == j && ctx.Err() == nil {
 				if r.Status == u.Entering {
 					m.display.uncertain = true
-					m.display.hidden = true
-				}
-				if r.Status == u.Entering && m.hideInput != nil {
-					m.hideInput(true)
 				}
 				m.display.result = r
 			}
@@ -350,8 +285,14 @@ func (m *Manager) unlockTarget(j *displayJob, boot string) u.Target {
 
 func (m *Manager) checkDisplay(j *displayJob) u.Result {
 	ctx := j.ctx
+	passive := j.manual || (j.done && !j.continuous)
 	info, ok := m.displayIdentity(ctx, j)
 	if !ok {
+		// A failed background sample is not proof of a device change. Keep
+		// checking identity; a positive mismatch still triggers verification.
+		if info.serial == "" {
+			return u.Result{}
+		}
 		if ctx.Err() == nil && m.viewers() > 0 {
 			m.connectMu.Lock()
 			m.mu.RLock()
@@ -362,56 +303,21 @@ func (m *Manager) checkDisplay(j *displayJob) u.Result {
 			}
 			m.connectMu.Unlock()
 		}
-		if j.submit != nil {
-			return u.Result{Status: u.Failed, Reason: "identity_unknown"}
-		}
 		return u.Result{}
 	}
 	if m.unlocker == nil {
 		return u.Result{}
 	}
-	p, err := m.unlocker.Store.UnlockPolicy(ctx, j.id)
-	miui := p.Strategy == u.StrategyXiaomiMIUI
-	if j.submit != nil {
-		if err != nil || info.bootID != j.boot || p.Block == "result_unknown" {
-			return u.Result{Status: u.Failed, Reason: "session_changed"}
-		}
-		return j.submit(m.unlockTarget(j, j.boot), miui)
+	if passive {
+		m.observeDisplay(j, m.displayPower(ctx, j))
+		return u.Result{}
 	}
+	p, err := m.unlocker.Store.UnlockPolicy(ctx, j.id)
 	power := m.displayPower(ctx, j)
-	observeOnly := j.manual || (j.done && !j.continuous) || err != nil || !p.Enabled || p.Block != ""
+	observeOnly := err != nil || !p.Enabled || p.Block != ""
 	if observeOnly || power == u.Asleep || power == u.Unknown {
-		v := m.unlocker.Observe(ctx, j.serial, power, miui, true)
-		m.displayMu.Lock()
-		d := &m.display
-		if d.job != j || ctx.Err() != nil {
-			m.displayMu.Unlock()
-			return u.Result{}
-		}
-		if v.Lock == "unlocked" {
-			d.uncertain = false
-			if d.result.Status == u.Failed || d.result.Status == "manual" || (d.result.Status == u.Suspended && p.Block == "") {
-				d.result = u.Result{Status: u.Unlocked}
-			}
-		}
-		if p.Block == "result_unknown" {
-			d.uncertain = true
-			d.result = u.Result{Status: u.Suspended, Reason: "result_unknown"}
-		}
-		if j.manual && v.Panel == "pin" && !d.uncertain && err == nil {
-			if d.boot == info.bootID {
-				v.Ticket = d.screen.Ticket
-			}
-			if v.Ticket == "" {
-				var token [16]byte
-				if _, err := rand.Read(token[:]); err == nil {
-					v.Ticket = hex.EncodeToString(token[:])
-				}
-			}
-		}
-		d.screen, d.observed, d.boot = v, time.Now(), info.bootID
-		m.displayMu.Unlock()
-		if j.manual || (j.done && !j.continuous) || power == u.Asleep || power == u.Unknown {
+		m.observeDisplay(j, power)
+		if power == u.Asleep || power == u.Unknown {
 			return u.Result{}
 		}
 		if err != nil {
@@ -427,9 +333,24 @@ func (m *Manager) checkDisplay(j *displayJob) u.Result {
 	if result.Status == u.Failed || result.Status == u.Suspended {
 		m.displayMu.Lock()
 		if m.display.job == j && ctx.Err() == nil {
-			m.display.screen = u.Screen{Power: "awake", Lock: "unknown", Panel: "unknown"}
+			m.display.screen = u.Screen{Power: "awake", Lock: "unknown"}
 		}
 		m.displayMu.Unlock()
 	}
 	return result
+}
+
+func (m *Manager) observeDisplay(j *displayJob, power u.Power) {
+	v := m.unlocker.Observe(j.ctx, j.serial, power)
+	m.displayMu.Lock()
+	defer m.displayMu.Unlock()
+	d := &m.display
+	if d.job != j || j.ctx.Err() != nil {
+		return
+	}
+	d.screen = v
+	if v.Lock == "unlocked" && (d.result.Status == u.Failed || d.result.Status == "manual" || d.result.Status == u.Suspended) {
+		// UI observation cannot release a durable automatic PIN claim.
+		d.result = u.Result{Status: u.Unlocked}
+	}
 }

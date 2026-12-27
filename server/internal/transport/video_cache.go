@@ -93,47 +93,11 @@ type videoSubscriber struct {
 // VideoHub is the sole owner of stream caching and video fan-out. Snapshot and
 // subscription registration share the publication lock. Each subscriber sends
 // asynchronously, so replay or a slow browser cannot stall the Android encoder.
-// HideInput drops video during sensitive input, including GOP replay.
-// Returning subscribers resynchronize on the next complete keyframe.
-func (h *VideoHub) HideInput(hide bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.hidden == hide {
-		return
-	}
-	h.hidden = hide
-	h.resuming = !hide
-	h.privacyEpoch++
-	if !hide {
-		epoch := h.privacyEpoch
-		for id, s := range h.subscribers {
-			id, s := id, s
-			time.AfterFunc(subscriberReadyTimeout, func() { h.expirePending(id, s, epoch) })
-		}
-	}
-	if hide {
-		h.cache.clearGOP()
-		for _, s := range h.subscribers {
-			s.synced = false
-		}
-		h.signalLocked()
-	}
-}
-
-func (h *VideoHub) Resuming() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.resuming
-}
-
 type VideoHub struct {
-	resuming     bool
-	privacyEpoch uint64
-	hidden       bool
-	mu           sync.Mutex
-	cache        videoCache
-	subscribers  map[any]*videoSubscriber
-	notify       chan struct{}
+	mu          sync.Mutex
+	cache       videoCache
+	subscribers map[any]*videoSubscriber
+	notify      chan struct{}
 }
 
 func NewVideoHub() *VideoHub {
@@ -200,16 +164,15 @@ func (h *VideoHub) Subscribe(id any, active func() bool, send func(VideoPacket) 
 	h.subscribers[id] = s
 	go h.run(id, s)
 	if !s.synced {
-		epoch := h.privacyEpoch
-		time.AfterFunc(subscriberReadyTimeout, func() { h.expirePending(id, s, epoch) })
+		time.AfterFunc(subscriberReadyTimeout, func() { h.expirePending(id, s) })
 	}
 	return len(snapshot), nil
 }
 
-// Do not leave a browser connected indefinitely to an incomplete GOP.
-func (h *VideoHub) expirePending(id any, s *videoSubscriber, epoch uint64) {
+// Only the initial wait for a decodable stream has a deadline.
+func (h *VideoHub) expirePending(id any, s *videoSubscriber) {
 	h.mu.Lock()
-	pending := !h.hidden && h.privacyEpoch == epoch && h.subscribers[id] == s && !s.synced
+	pending := h.subscribers[id] == s && !s.synced
 	if pending {
 		delete(h.subscribers, id)
 		close(s.done)
@@ -286,16 +249,9 @@ func (h *VideoHub) Publish(ctx context.Context, p VideoPacket) error {
 	// All consumers and the cache share an immutable copy of this access unit.
 	p.Data = append([]byte(nil), p.Data...)
 	h.mu.Lock()
-	if h.hidden && !p.Config {
-		h.mu.Unlock()
-		return nil
-	}
 	wasReady := h.cache.ready()
 	changed := h.cache.add(p)
 	ready := h.cache.ready()
-	if ready {
-		h.resuming = false
-	}
 	if ready != wasReady || changed {
 		h.signalLocked()
 	}
@@ -335,9 +291,6 @@ func (h *VideoHub) Publish(ctx context.Context, p VideoPacket) error {
 // A new Scrcpy session must never inherit video from the previous session.
 func (h *VideoHub) Reset() {
 	h.mu.Lock()
-	h.hidden = false
-	h.resuming = false
-	h.privacyEpoch++
 	hadState := len(h.cache.sps) > 0 || len(h.cache.pps) > 0 || len(h.subscribers) > 0
 	h.cache = videoCache{}
 	h.signalLocked()
