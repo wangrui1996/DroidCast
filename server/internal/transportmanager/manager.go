@@ -77,6 +77,7 @@ func (m *Manager) Close() error {
 
 var _ transport.Server = (*Manager)(nil)
 
+func (m *Manager) Resuming() bool      { return m.hub.Resuming() }
 func (m *Manager) HideInput(hide bool) { m.hub.HideInput(hide) }
 
 func (m *Manager) ConnectedViewers() int {

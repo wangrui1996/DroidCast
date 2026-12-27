@@ -50,13 +50,13 @@ func hierarchyPanel(raw string) panel {
 		switch id {
 		case "com.android.systemui:id/keyguard_status_view", "com.android.systemui:id/keyguard_clock_container":
 			lock = true
-		case "com.android.systemui:id/pinEntry":
+		case "com.android.systemui:id/pinEntry", "com.android.systemui:id/pin_entry":
 			if !focused || !enabled || !password || pin {
 				return uncertain
 			}
 			pin = true
 		default:
-			if focused || password || strings.Contains(strings.ToLower(id), "sim_pin") || strings.Contains(strings.ToLower(id), "sim_puk") {
+			if focused || password || strings.Contains(strings.ReplaceAll(strings.ToLower(id), "_", ""), "simpin") || strings.Contains(strings.ReplaceAll(strings.ToLower(id), "_", ""), "simpuk") {
 				return uncertain
 			}
 		}

@@ -24,12 +24,13 @@ type Policy struct {
 	Mode, Strategy, Version, Boot, Block string
 }
 
-// The durable claim precedes the first key. Only a verified success or
+// The durable claim precedes the first key. After dispatch only verified success or
 // explicit administrator recovery can release it, even across restarts.
 type Store interface {
 	UnlockPolicy(context.Context, string) (Policy, error)
 	BindBoot(context.Context, string, string, string) error
 	ClaimPIN(context.Context, string, string, string) (string, error)
+	ReleaseUnused(context.Context, string, string, string) error
 	CompleteUnlock(context.Context, string, string, string) error
 }
 

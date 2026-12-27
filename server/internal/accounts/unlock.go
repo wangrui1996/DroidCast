@@ -66,10 +66,21 @@ func (s *Store) ClaimPIN(ctx context.Context, id, version, boot string) (string,
 	if err != nil {
 		return "", err
 	}
+	if !deviceunlock.ValidPIN(pin) {
+		return "", errors.New("invalid configured PIN")
+	}
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
 	return pin, nil
+}
+
+// ReleaseUnused is only called before the first dispatch. Recovery and
+// configuration edits invalidate the version, preventing a stale release.
+func (s *Store) ReleaseUnused(ctx context.Context, id, version, boot string) error {
+	return one(s.db.ExecContext(ctx, `UPDATE unlock_guard SET block='',last_result='',attempted_at=''
+ WHERE device_id=? AND boot=? AND block='result_unknown' AND EXISTS
+ (SELECT 1 FROM device_security WHERE device_id=? AND updated_at=?)`, id, boot, id, version))
 }
 
 func (s *Store) CompleteUnlock(ctx context.Context, id, version, boot string) error {

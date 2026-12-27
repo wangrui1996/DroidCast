@@ -604,6 +604,7 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(sess.UserID, 10, 64)
 		if snap.DeviceID != "" && !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
 			snap.Unlock = nil
+			snap.Screen = nil
 			snap.Serial = ""
 			snap.DeviceID = ""
 			snap.Connected = false

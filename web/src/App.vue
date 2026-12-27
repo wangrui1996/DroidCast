@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, nextTick, ref } from 'vue';
+import UnlockOverlay from './components/UnlockOverlay.vue';
+import { useDeviceUnlock, type ScreenState, type UnlockState } from './composables/useDeviceUnlock';
 import AssistiveTouch from './components/AssistiveTouch.vue';
 import KeyboardPanel from './components/KeyboardPanel.vue';
 import RemoteHeader from './components/RemoteHeader.vue';
@@ -23,7 +25,8 @@ interface AndroidDevice {
 }
 
 interface DeviceSnapshot {
-  unlock?: { status: string; reason?: string };
+  unlock?: UnlockState;
+  screen?: ScreenState;
   status: string;
   connected: boolean;
   serial?: string;
@@ -50,17 +53,8 @@ const remoteAudio = ref<HTMLAudioElement>();
 const audioPlayback = ref<AudioStatus>({ state: 'off' });
 const audioAvailable = ref(false);
 const status = ref('正在初始化');
-const unlock = ref<DeviceSnapshot['unlock']>();
-const unlocking = computed(() => ['preparing', 'unlocking', 'verifying'].includes(unlock.value?.status || ''));
-const dismissedUnlock = ref('');
-function dismissUnlock(): void { dismissedUnlock.value = unlock.value?.status || ''; }
-const unlockHint = computed(() => {
-  if (dismissedUnlock.value === unlock.value?.status) return '';
-  if (unlocking.value) return '正在自动解锁，远程输入暂时停用';
-  if (unlock.value?.status === 'suspended') return '自动解锁已暂停，请联系管理员';
-  if (unlock.value?.status === 'failed') return '未能确认安全的解锁状态，请手动处理';
-  return '';
-});
+const unlock = useDeviceUnlock(event => client?.sendControl(event));
+const { visible, title, detail, busy, keypad, canRequest, submitting } = unlock;
 const authResolved = ref(false);
 const authenticated = ref(false);
 const role = ref('');
@@ -93,7 +87,14 @@ let deviceConnectPromise: Promise<void> | undefined;
 let lastConnectAttempt = 0;
 let remoteGeneration = 0;
 const activePointers = new Set<number>();
-const DEVICE_POLL_INTERVAL_MS = 3_000;
+function schedulePoll(serial: string, generation: number, delay: number) {
+  devicePollTimer = window.setTimeout(async () => {
+    if (generation !== remoteGeneration || disposed || !isRemote.value) return;
+    await pollDevice(serial);
+    if (generation === remoteGeneration && !disposed && isRemote.value)
+      schedulePoll(serial, generation, unlock.delay.value);
+  }, delay);
+}
 const CONNECT_RETRY_INTERVAL_MS = 5_000;
 
 async function fetchDeviceSnapshot(): Promise<DeviceSnapshot> {
@@ -169,7 +170,10 @@ async function pollDevice(serial: string): Promise<void> {
     const snapshot = await fetchDeviceSnapshot();
     if (generation !== remoteGeneration || !isRemote.value) return;
     updateAudioAvailability(snapshot.audioAvailable === true);
-    unlock.value = snapshot.deviceId === serial ? snapshot.unlock : undefined;
+    if (snapshot.deviceId === serial && snapshot.scrcpyRunning) {
+      unlock.update(snapshot.screen, snapshot.unlock);
+      if (visible.value) showKeyboard.value = false;
+    } else unlock.reset();
     if (snapshot.status === 'ready' && snapshot.scrcpyRunning && snapshot.deviceId === serial) return;
 
     const target = snapshot.devices.find(device => device.serial === serial);
@@ -221,7 +225,7 @@ async function start(serial: string): Promise<void> {
     }
 
     if (config.deviceEnabled) {
-      devicePollTimer = window.setInterval(() => void pollDevice(serial), DEVICE_POLL_INTERVAL_MS);
+      schedulePoll(serial, generation, 500);
       try {
         await connectDevice(serial);
       } catch (error) {
@@ -251,6 +255,8 @@ async function start(serial: string): Promise<void> {
 }
 
 function control(controlEvent: ControlEvent): void {
+  if (controlEvent.action === 'show_unlock') { unlock.reopen(); return; }
+  if (busy.value || keypad.value || submitting.value) return;
   if (controlEvent.type === 'system' && controlEvent.action === 'keyboard') {
     if (showKeyboard.value) showKeyboard.value = false;
     else {
@@ -269,7 +275,7 @@ function control(controlEvent: ControlEvent): void {
 }
 
 function sendText(text: string): void {
-  if (text) client?.sendControl({ type: 'text', text });
+  if (text && !visible.value) client?.sendControl({ type: 'text', text });
 }
 
 function pointer(event: PointerEvent, action: string): void {
@@ -401,9 +407,8 @@ async function enterDevice(serial: string): Promise<void> {
 
 async function stopRemote(): Promise<void> {
   ++remoteGeneration;
-  unlock.value = undefined;
-  dismissedUnlock.value = '';
-  if (devicePollTimer !== undefined) window.clearInterval(devicePollTimer);
+  unlock.reset();
+  if (devicePollTimer !== undefined) window.clearTimeout(devicePollTimer);
   devicePollTimer = undefined;
   deviceConnectPromise = undefined;
   showKeyboard.value = false;
@@ -461,16 +466,13 @@ onBeforeUnmount(() => {
           @pointerup="event => pointer(event, 'up')" @pointercancel="event => pointer(event, 'cancel')" />
         <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" @send="sendText" @close="showKeyboard = false" />
       </section>
-      <div v-if="unlockHint" class="unlock-hint" role="status">
-        {{ unlockHint }}
-        <button v-if="unlocking" type="button" @click="control({ type: 'system', action: 'cancel_unlock' })">手动接管</button>
-        <button v-else type="button" @click="dismissUnlock" aria-label="关闭解锁提示">×</button>
-      </div>
+      <UnlockOverlay v-if="visible" :title="title" :detail="detail" :busy="busy" :keypad="!!keypad"
+        :can-request="canRequest" :submitting="submitting" @request="unlock.takeOver" @hide="unlock.dismiss" @submit="unlock.submit" />
       <audio ref="remoteAudio" playsinline muted />
       <RemoteHeader :status="status" :audio-status="audioStatus" :audio-label="audioLabel"
         :audio-enabled="audioEnabled" :audio-available="audioAvailable" :return-label="returnLabel"
         @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />
-      <AssistiveTouch :mobile="mobile" :keyboard-open="showKeyboard" :status="status"
+      <AssistiveTouch :show-unlock="!visible && (unlock.screen.value?.lock === 'locked' || unlock.screen.value?.lock === 'unknown')" :mobile="mobile" :keyboard-open="showKeyboard" :status="status"
         :audio-status="audioStatus" :audio-label="audioLabel" :audio-enabled="audioEnabled"
         :audio-available="audioAvailable" :return-label="returnLabel" :fullscreen-available="fullscreenAvailable"
         @control="control" @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />
@@ -480,8 +482,3 @@ onBeforeUnmount(() => {
     </main>
   </template>
 </template>
-
-<style scoped>
-.unlock-hint { position:absolute; top:calc(56px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%); z-index:50; padding:8px 12px; display:flex; gap:10px; align-items:center; background:#142239ed; color:white; font-size:13px; border-radius:10px; width:max-content; max-width:90%; }
-.unlock-hint button { flex:none; color:#bbe0ff; background:transparent; border:none; padding:5px; }
-</style>

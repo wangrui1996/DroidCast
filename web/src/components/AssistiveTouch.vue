@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 const props = defineProps<{
   mobile: boolean;
+  showUnlock: boolean;
   keyboardOpen: boolean;
   status: string;
   audioStatus: string;
@@ -26,6 +27,7 @@ let drag: { id: number; sx: number; sy: number; x: number; y: number; moved: boo
 let suppressClick = false;
 
 const actions = computed(() => [
+  ...(props.showUnlock ? [{ n: '手动解锁', v: 'show_unlock', icon: '🔒' }] : []),
   { n: '返回', v: 'back', icon: '‹' }, { n: '主页', v: 'home', icon: '⌂' },
   { n: '多任务', v: 'recent', icon: '▢' }, { n: '音量+', v: 'volume_up', icon: '＋' },
   { n: '音量−', v: 'volume_down', icon: '−' }, { n: '电源', v: 'power', icon: '⏻' },

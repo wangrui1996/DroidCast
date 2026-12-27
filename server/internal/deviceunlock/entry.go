@@ -12,10 +12,10 @@ import (
 var (
 	sizeRE      = regexp.MustCompile(`(?m)^(Physical|Override) size:\s*(\d+)x(\d+)\s*$`)
 	rotationRE  = regexp.MustCompile(`(?m)^\s*SurfaceOrientation:\s*([0-3])\b`)
-	focusRE     = regexp.MustCompile(`(?m)^\s*mCurrentFocus=([^\r\n]+)`)
+	focusRE     = regexp.MustCompile(`(?m)^\s*mCurrentFocus[ \t]*=[ \t]*([^\r\n]+)`)
 	systemFocus = regexp.MustCompile(`^Window\{[a-fA-F0-9]+ u0 (?:NotificationShade|StatusBar|Keyguard|com\.android\.systemui/(?:\.\w+\.)*Keyguard)\}$`)
-	modeRE      = regexp.MustCompile(`(?im)^\s*(?:mCurrentSecurityMode|mSecurityMode|currentSecurityMode|mCurrentSecuritySelection)\s*[:=]\s*(\w+)`)
-	bouncerRE   = regexp.MustCompile(`(?im)^\s*(?:mBouncer\.isShowing\(\)|mPrimaryBouncerIsShowing|mBouncerShowing|mBouncerIsShowing|isBouncerShowing|isShowingBouncer)\s*[:=]\s*(true|false)\b`)
+	modeRE      = regexp.MustCompile(`(?im)^\s*(?:mCurrentSecurityMode|mSecurityMode|currentSecurityMode|mCurrentSecuritySelection|securityMode)\s*[:=]\s*(?:SecurityMode\.)?(\w+)`)
+	bouncerRE   = regexp.MustCompile(`(?im)^\s*(?:mBouncer\.isShowing\(\)|mPrimaryBouncerIsShowing|mBouncerShowing|mIsBouncerShowing|mBouncerIsShowing|isBouncerShowing|isShowingBouncer)\s*[:=]\s*(true|false)\b`)
 	blockedRE   = regexp.MustCompile(`(?im)^\s*(?:mIsSimPinSecure|mSimPinSecure|mIsLockedOut|mLockedOut|mIsBouncerAnimatingAway|mBouncerAnimatingAway|mShowingSoon)\s*[:=]\s*true\b`)
 )
 
@@ -64,6 +64,8 @@ const (
 	ready
 	dismissed
 	missingFields
+	passwordPanel
+	patternPanel
 )
 
 // Never infer PIN entry from Keyguard visibility alone. Unknown OEM layouts
@@ -85,6 +87,14 @@ func parsePanel(focus, ui string) panel {
 	}
 	modes := modeRE.FindAllStringSubmatch(ui, -1)
 
+	if len(modes) == 1 && shown == 1 {
+		switch strings.ToLower(modes[0][1]) {
+		case "pattern":
+			return patternPanel
+		case "password":
+			return passwordPanel
+		}
+	}
 	for _, m := range modes {
 		if !strings.EqualFold(m[1], "pin") {
 			return uncertain
@@ -107,11 +117,26 @@ func (e *Executor) panel(ctx context.Context, t Target, miui bool) panel {
 	if !state.interactive() {
 		return uncertain
 	}
-	ui, err := e.shell(ctx, t.Serial, "dumpsys", "activity", "service", "com.android.systemui/.SystemUIService")
+	if state.surface != uncertain {
+		return state.surface
+	}
+	return e.readPanel(ctx, t.Serial)
+}
+
+// Some versions put mCurrentFocus only in the full window dump.
+func (e *Executor) focus(ctx context.Context, serial string) (string, error) {
+	raw, err := e.shell(ctx, serial, "dumpsys", "window", "windows")
+	if err != nil || !focusRE.MatchString(raw) {
+		return e.shell(ctx, serial, "dumpsys", "window")
+	}
+	return raw, nil
+}
+func (e *Executor) readPanel(ctx context.Context, serial string) panel {
+	ui, err := e.shell(ctx, serial, "dumpsys", "activity", "service", "com.android.systemui/.SystemUIService")
 	if err != nil {
 		return uncertain
 	}
-	focus, err := e.shell(ctx, t.Serial, "dumpsys", "window", "windows")
+	focus, err := e.focus(ctx, serial)
 	if err != nil {
 		return uncertain
 	}
@@ -119,7 +144,7 @@ func (e *Executor) panel(ctx context.Context, t Target, miui bool) panel {
 	if p != missingFields {
 		return p
 	}
-	raw, err := e.shell(ctx, t.Serial, "uiautomator", "dump", "/dev/tty")
+	raw, err := e.shell(ctx, serial, "uiautomator", "dump", "/dev/tty")
 	if err != nil {
 		return uncertain
 	}
@@ -128,7 +153,7 @@ func (e *Executor) panel(ctx context.Context, t Target, miui bool) panel {
 		return uncertain
 	}
 	// The dump can take a while. Require the same SystemUI window again.
-	latest, err := e.shell(ctx, t.Serial, "dumpsys", "window", "windows")
+	latest, err := e.focus(ctx, serial)
 	if err != nil || parsePanel(latest, ui) != missingFields || focusRE.FindString(latest) != focusRE.FindString(focus) {
 		return uncertain
 	}
@@ -137,17 +162,20 @@ func (e *Executor) panel(ctx context.Context, t Target, miui bool) panel {
 
 func (e *Executor) prepare(ctx context.Context, t Target, miui bool) panel {
 	p := e.panel(ctx, t, miui)
+	if p == uncertain && waitContext(ctx, 300*time.Millisecond) == nil {
+		p = e.panel(ctx, t, miui)
+	}
 	if p != closed {
 		return p
 	}
 	if !t.Valid(ctx) || e.swipe(ctx, t.Serial) != nil {
 		return uncertain
 	}
-	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+	c, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	for waitContext(c, 200*time.Millisecond) == nil {
 		p = e.panel(c, t, miui)
-		if p == ready || p == dismissed {
+		if p == ready || p == dismissed || p == passwordPanel || p == patternPanel {
 			return p
 		}
 	}

@@ -98,7 +98,19 @@ type videoSubscriber struct {
 func (h *VideoHub) HideInput(hide bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.hidden == hide {
+		return
+	}
 	h.hidden = hide
+	h.resuming = !hide
+	h.privacyEpoch++
+	if !hide {
+		epoch := h.privacyEpoch
+		for id, s := range h.subscribers {
+			id, s := id, s
+			time.AfterFunc(subscriberReadyTimeout, func() { h.expirePending(id, s, epoch) })
+		}
+	}
 	if hide {
 		h.cache.clearGOP()
 		for _, s := range h.subscribers {
@@ -108,12 +120,20 @@ func (h *VideoHub) HideInput(hide bool) {
 	}
 }
 
+func (h *VideoHub) Resuming() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.resuming
+}
+
 type VideoHub struct {
-	hidden      bool
-	mu          sync.Mutex
-	cache       videoCache
-	subscribers map[any]*videoSubscriber
-	notify      chan struct{}
+	resuming     bool
+	privacyEpoch uint64
+	hidden       bool
+	mu           sync.Mutex
+	cache        videoCache
+	subscribers  map[any]*videoSubscriber
+	notify       chan struct{}
 }
 
 func NewVideoHub() *VideoHub {
@@ -180,15 +200,16 @@ func (h *VideoHub) Subscribe(id any, active func() bool, send func(VideoPacket) 
 	h.subscribers[id] = s
 	go h.run(id, s)
 	if !s.synced {
-		time.AfterFunc(subscriberReadyTimeout, func() { h.expirePending(id, s) })
+		epoch := h.privacyEpoch
+		time.AfterFunc(subscriberReadyTimeout, func() { h.expirePending(id, s, epoch) })
 	}
 	return len(snapshot), nil
 }
 
 // Do not leave a browser connected indefinitely to an incomplete GOP.
-func (h *VideoHub) expirePending(id any, s *videoSubscriber) {
+func (h *VideoHub) expirePending(id any, s *videoSubscriber, epoch uint64) {
 	h.mu.Lock()
-	pending := h.subscribers[id] == s && !s.synced
+	pending := !h.hidden && h.privacyEpoch == epoch && h.subscribers[id] == s && !s.synced
 	if pending {
 		delete(h.subscribers, id)
 		close(s.done)
@@ -272,6 +293,9 @@ func (h *VideoHub) Publish(ctx context.Context, p VideoPacket) error {
 	wasReady := h.cache.ready()
 	changed := h.cache.add(p)
 	ready := h.cache.ready()
+	if ready {
+		h.resuming = false
+	}
 	if ready != wasReady || changed {
 		h.signalLocked()
 	}
@@ -312,6 +336,8 @@ func (h *VideoHub) Publish(ctx context.Context, p VideoPacket) error {
 func (h *VideoHub) Reset() {
 	h.mu.Lock()
 	h.hidden = false
+	h.resuming = false
+	h.privacyEpoch++
 	hadState := len(h.cache.sps) > 0 || len(h.cache.pps) > 0 || len(h.subscribers) > 0
 	h.cache = videoCache{}
 	h.signalLocked()

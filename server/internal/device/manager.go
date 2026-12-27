@@ -24,6 +24,7 @@ type Scrcpy interface {
 
 type Manager struct {
 	hideInput       func(bool)
+	resuming        func() bool
 	discovery       discoveryState
 	adb             adb.Client
 	scrcpy          Scrcpy
@@ -247,9 +248,11 @@ func (m *Manager) Status() Snapshot {
 			}
 		}
 	}
+	unlock, screen := m.displayStatus(m.selectedDeviceID)
 	result := Snapshot{
 		CaptureGeneration: m.captureGeneration,
-		Unlock:            m.unlockStatus(m.selectedDeviceID),
+		Unlock:            unlock,
+		Screen:            screen,
 		Status:            m.status,
 		Connected:         m.selected != "",
 		Serial:            m.selectedSerial,

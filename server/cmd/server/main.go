@@ -79,7 +79,7 @@ func main() {
 	devices = device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
 	devices.SetAutoUnlockProvider(accountStore)
 	devices.SetViewerCount(t.ConnectedViewers)
-	devices.SetInputPrivacy(t.HideInput)
+	devices.SetInputPrivacy(t.HideInput, t.Resuming)
 	devices.SetNetworkDiscovery(func() (string, int) { v := runtimeSettings.Get(); return v.NetworkScanCIDR, v.NetworkScanPort })
 	wirelessDevices, err := accountStore.ListWirelessDevices(ctx)
 	if err != nil {

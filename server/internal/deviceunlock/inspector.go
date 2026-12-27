@@ -32,6 +32,7 @@ type androidState struct {
 	wake               Power
 	lock               lockState
 	secure, aod, clear bool
+	surface            panel
 }
 
 func (s androidState) interactive() bool {
@@ -42,10 +43,10 @@ var (
 	wakeRE     = regexp.MustCompile(`(?im)^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing)\b`)
 	displayRE  = regexp.MustCompile(`(?im)^\s*Display Power:\s*state=(ON|OFF)\b`)
 	sectionRE  = regexp.MustCompile(`(?i)^Keyguard(?:ServiceDelegate|StateMonitor)\b`)
-	showingRE  = regexp.MustCompile(`(?i)^(?:mIsShowing|isKeyguardShowing|mKeyguardShowing|showing)\s*=\s*(true|false)\b`)
-	secureRE   = regexp.MustCompile(`(?i)^(?:secure|mIsSecure)\s*=\s*(true|false)\b`)
-	occludedRE = regexp.MustCompile(`(?i)^(?:occluded|mOccluded|mIsOccluded)\s*=\s*(true|false)\b`)
-	aodRE      = regexp.MustCompile(`(?im)^\s*mDreamingLockscreen\s*=\s*(true|false)\b`)
+	showingRE  = regexp.MustCompile(`(?i)^(?:mIsShowing|isKeyguardShowing|mKeyguardShowing|mShowing|showing)\s*[:=]\s*(true|false)\b`)
+	secureRE   = regexp.MustCompile(`(?i)^(?:secure|mIsSecure|mSecure|isSecure)\s*[:=]\s*(true|false)\b`)
+	occludedRE = regexp.MustCompile(`(?i)^(?:occluded|mOccluded|mIsOccluded)\s*[:=]\s*(true|false)\b`)
+	aodRE      = regexp.MustCompile(`(?im)^\s*(?:mDreamingLockscreen|mAodShowing|isAodShowing)\s*[:=]\s*(true|false)\b`)
 )
 
 func ParsePower(s string) Power {
@@ -116,7 +117,7 @@ func parsePolicy(policy string) androidState {
 	return s
 }
 func (e *Executor) shell(ctx context.Context, serial string, args ...string) (string, error) {
-	c, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if err := c.Err(); err != nil {
 		return "", err
@@ -152,6 +153,15 @@ func (e *Executor) inspect(ctx context.Context, serial string, power Power, miui
 	var seen flags
 	for _, m := range matches {
 		seen.add(m[1])
+	}
+	// Older MIUI builds may omit AOD entirely. Only continue on an
+	// awake, unobscured secure lock with a confirmed SystemUI surface.
+	if miui && seen == 0 && s.interactive() {
+		s.surface = e.readPanel(ctx, serial)
+		switch s.surface {
+		case ready, closed, passwordPanel, patternPanel:
+			return s, nil
+		}
 	}
 	if seen == 3 || (miui && seen == 0) {
 		return s, errors.New("AOD unknown")

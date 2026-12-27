@@ -62,59 +62,42 @@ func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) R
 	case dismissed:
 		return Result{Status: Unlocked}
 	case ready:
+	case passwordPanel, patternPanel:
+		return Result{Failed, "unsupported_panel"}
 	default:
 		return Result{Failed, "panel_unconfirmed"}
 	}
-	// Recheck before storing the irreversible reservation.
-	if e.panel(ctx, t, miui) != ready || !t.Valid(ctx) {
+	// prepare already observed the current panel. Refresh after identity
+	// validation, before the durable reservation. Leave time for verification.
+	if !t.Valid(ctx) || e.panel(ctx, t, miui) != ready {
 		return Result{Failed, "panel_changed"}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 9*time.Second {
+		return Result{Failed, "timeout"}
 	}
 	pin, err := e.Store.ClaimPIN(ctx, t.ID, p.Version, t.Boot)
 	if err != nil {
 		return Result{Failed, "claim_denied"}
 	}
-	pending := Result{Suspended, "result_unknown"}
-	if len(pin) < 4 || len(pin) > 16 {
-		return pending
+	if !ValidPIN(pin) {
+		return Result{Suspended, "result_unknown"}
 	}
-	for _, v := range pin {
-		if v < '0' || v > '9' {
-			return pending
-		}
-	}
-	if t.Notify != nil {
-		t.Notify(Result{Status: Entering})
-	}
-	for i, d := range pin {
-		if (i > 0 && e.panel(ctx, t, miui) != ready) || !e.current(ctx, t, p) {
-			return pending
-		}
-		if e.keyevent(ctx, t.Serial, strconv.Itoa(7+int(d-'0'))) != nil {
-			return pending
-		}
-	}
-	if t.Notify != nil {
-		t.Notify(Result{Status: Verifying})
-	}
-	// Some devices auto-confirm. Never send Enter after the panel disappears.
-	if e.panel(ctx, t, miui) == ready && e.current(ctx, t, p) {
-		if e.keyevent(ctx, t.Serial, "66") != nil {
-			return pending
-		}
-	}
-	stable := 0
-	_, err = e.waitFor(ctx, t.Serial, miui, 6*time.Second, func(s androidState) bool {
-		if s.wake == Awake && s.lock == lockUnlocked {
-			stable++
-		} else {
-			stable = 0
-		}
-		return stable >= 2
+	result := e.enter(ctx, t, pin, miui, func() bool { return e.current(ctx, t, p) }, func(code int) error {
+		return e.keyevent(ctx, t.Serial, strconv.Itoa(code))
 	})
-	if err != nil || !e.current(ctx, t, p) || e.Store.CompleteUnlock(ctx, t.ID, p.Version, t.Boot) != nil {
-		return pending
+	// enter returns Failed only before dispatch. Once a write is attempted
+	// even a transport error is ambiguous and must keep the durable block.
+	if result.Status == Failed {
+		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		if e.Store.ReleaseUnused(cleanup, t.ID, p.Version, t.Boot) != nil {
+			return Result{Suspended, "result_unknown"}
+		}
 	}
-	return Result{Status: Unlocked}
+	if result.Status == Unlocked && e.Store.CompleteUnlock(ctx, t.ID, p.Version, t.Boot) != nil {
+		return Result{Suspended, "result_unknown"}
+	}
+	return result
 }
 
 func (e *Executor) current(ctx context.Context, t Target, p Policy) bool {
