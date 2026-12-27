@@ -1,4 +1,4 @@
-import { apiUrl } from '../config/runtime';
+import { request } from './request';
 
 export interface AndroidDevice {
   serial: string;
@@ -13,6 +13,13 @@ export interface AndroidDevice {
   usbState?: string;
   tcpState?: string;
 }
+export interface AdminDevice extends AndroidDevice { ignored: boolean; }
+export interface DevicePreferences { deviceId: string; ignored: boolean; }
+export function setDeviceIgnored(deviceId: string, ignored: boolean): Promise<DevicePreferences> {
+  return request<DevicePreferences>(`admin/devices/${encodeURIComponent(deviceId)}/preferences`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ignored }),
+  });
+}
 export const VIDEO_QUALITY_OPTIONS = [
   { value: '', label: '跟随系统推荐' },
   { value: '480p', label: '流畅 · 480p' },
@@ -24,11 +31,6 @@ export interface DeviceVideoQuality { preferredQuality: string; maxQuality: stri
 export interface UserDeviceList {
   devices: AndroidDevice[];
   defaultDeviceId: string;
-}
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(apiUrl(path), { ...init, credentials: 'same-origin', cache: 'no-store' });
-  if (!response.ok) throw new Error((await response.text()) || `请求失败 (${response.status})`);
-  return response.json() as Promise<T>;
 }
 export function listMyDevices(): Promise<UserDeviceList> { return request<UserDeviceList>('devices'); }
 export function setDefaultDevice(deviceId: string): Promise<{ defaultDeviceId: string }> {
@@ -42,7 +44,7 @@ export interface AdminUser {
   defaultDeviceId?: string;
   devices: string[];
 }
-export function listAdminDevices(): Promise<AndroidDevice[]> { return request<AndroidDevice[]>('admin/devices'); }
+export function listAdminDevices(): Promise<AdminDevice[]> { return request<AdminDevice[]>('admin/devices'); }
 export function listUsers(): Promise<AdminUser[]> { return request<AdminUser[]>('admin/users'); }
 export function createUser(email: string, username: string, password: string): Promise<AdminUser> {
   return request<AdminUser>('admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, username, password }) });
@@ -60,8 +62,8 @@ export interface WirelessConnection {
   port: number;
   tcpSerial: string;
 }
-export function scanAdminDevices(): Promise<AndroidDevice[]> {
-  return request<AndroidDevice[]>('admin/devices/scan', { method: 'POST' });
+export function scanAdminDevices(): Promise<AdminDevice[]> {
+  return request<AdminDevice[]>('admin/devices/scan', { method: 'POST' });
 }
 export function enableTCPADB(usbSerial: string, port = 5555): Promise<WirelessConnection> {
   return request<WirelessConnection>('admin/devices/tcp/enable', {
@@ -84,6 +86,9 @@ export interface DeviceSecurityStatus {
   deviceId: string;
   pinConfigured: boolean;
   autoUnlock: boolean;
+  block?: string;
+  attemptedAt?: string;
+  lastResult?: string;
   strategyId: string;
   updatedAt?: string;
 }
@@ -141,4 +146,13 @@ export function getUserDeviceMaxQuality(userId: number, deviceId: string): Promi
 }
 export function setUserDeviceMaxQuality(userId: number, deviceId: string, maxQuality: string): Promise<{success:boolean;maxQuality:string}> {
   return request(`admin/users/${userId}/devices/${encodeURIComponent(deviceId)}/quality`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({maxQuality}) });
+}
+
+export async function resumeDeviceUnlock(id: string): Promise<DeviceSecurityStatus> {
+  await request(`admin/devices/${encodeURIComponent(id)}/security/resume`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  });
+  return getDeviceSecurity(id);
 }

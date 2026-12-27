@@ -1,0 +1,43 @@
+
+# Git
+.git
+.gitignore
+
+# IDE
+.vscode
+.idea
+
+# Runtime configuration
+.env
+.env.*
+!.env.example
+
+# Persistent runtime data
+data/
+adb/
+**/adbkey
+**/adbkey.pub
+**/*.adb_key
+
+# Build output
+release/
+dist/
+web/dist/
+web/node_modules/
+**/node_modules/
+**/*.tsbuildinfo
+
+# Go debug output
+**/__debug_bin*
+**/*.test
+
+# Temporary files
+*.log
+*.tmp
+*.tar
+*.tar.gz
+*.zip
+
+# Operating system
+.DS_Store
+Thumbs.db

@@ -15,11 +15,14 @@ export class H264CanvasDecoder {
   private lastTimestamp = -1;
   private disposed = false;
   private frameRendered = false;
+  private frameWidth = 0;
+  private frameHeight = 0;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly onStatus: DecoderStatus = () => undefined,
     private readonly backdropCanvas?: HTMLCanvasElement,
+    private readonly onFrameSize: (width: number, height: number) => void = () => undefined,
   ) {
     const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (!context) throw new Error('Canvas 2D is unavailable');
@@ -159,6 +162,11 @@ export class H264CanvasDecoder {
           this.backdropCanvas.height = height;
         }
         this.backdropContext?.drawImage(frame, 0, 0, width, height);
+      }
+      if (this.frameWidth !== width || this.frameHeight !== height) {
+        this.frameWidth = width;
+        this.frameHeight = height;
+        this.onFrameSize(width, height);
       }
       if (!this.frameRendered) {
         this.frameRendered = true;

@@ -1,45 +1,68 @@
-*{box-sizing:border-box}
-html,body,#app{margin:0;width:100%;min-height:100%;background:#090b10;color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+* { box-sizing: border-box }
+html, body, #app { margin: 0; width: 100%; min-height: 100%; background: #090b10; color: #fff; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+/* Only the projection page locks document scrolling. Admin/device pages scroll normally. */
+html, body { overflow-x: hidden; overflow-y: auto }
+body, #app { min-height: 100dvh }
+html:has(.remote), body:has(.remote) { overflow: hidden; overscroll-behavior: none }
+button { font: inherit }
 
-/* 全站允许纵向滚动，避免管理界面被锁定 */
-html,body{overflow-x:hidden;overflow-y:auto}
-body,#app{min-height:100dvh}
-button{font:inherit}
+.remote { position: fixed; inset: 0; width: 100%; height: 100dvh; overflow: hidden; background: #090b10; isolation: isolate; overscroll-behavior: none }
+.screen-stage { position: absolute; inset: 58px 108px 0 0; display: grid; place-items: center; overflow: hidden; background: radial-gradient(ellipse at 50% 45%, #273247 0%, #151b28 48%, #090b10 100%) }
+.screen-backdrop, .screen-backdrop-canvas { position: absolute; inset: -28px; width: calc(100% + 56px); height: calc(100% + 56px); object-fit: cover; filter: blur(28px) brightness(.34) saturate(.78); transform: scale(1.06); pointer-events: none }
+.screen-backdrop-canvas { display: none }
+/* Explicit image geometry is supplied by useProjectionLayout. Never show
+   the browser's initial intrinsic-size frame before the dimensions exist. */
+.screen-foreground { position: absolute; display: block; object-fit: contain; object-position: center; visibility: hidden }
+.remote-video { z-index: 1; pointer-events: none }
+.screen-input { z-index: 2; touch-action: none }
+.remote.transport-websocket .screen-backdrop { display: none }
+.remote.transport-websocket .screen-backdrop-canvas { display: block }
+.remote.transport-websocket .remote-video { display: none }
+.remote-header { position: absolute; z-index: 8; top: 0; left: 0; right: 0; height: 58px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 9px 18px; background: linear-gradient(180deg, #0b0e16ed, #0b0e16a8); border-bottom: 1px solid #ffffff12; backdrop-filter: blur(14px) }
+.remote-brand, .remote-actions { display: flex; align-items: center; gap: 12px }
+.remote-brand { min-width: 0 }
+.remote-brand strong { font-size: 17px; letter-spacing: .01em }
+.connection-state, .audio-state { min-width: 0; color: #b7c5d8; font-size: 12px; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.remote-actions { flex: none }
+.remote-actions button, .keyboard-panel button { border: 1px solid #ffffff24; border-radius: 9px; padding: 8px 12px; background: #ffffff12; color: #fff; cursor: pointer; white-space: nowrap }
+.remote-actions button:disabled, .keyboard-panel button:disabled, .mobile-control-menu button:disabled { opacity: .45; cursor: not-allowed }
+.audio-trigger[aria-pressed="true"] { border-color: #36a269; color: #8ee0b2 }
+.remote-controls { position: absolute; z-index: 9; inset: 68px 14px 14px auto; display: flex; align-items: center; pointer-events: none }
+.desktop-controls { width: 76px; max-height: 100%; overflow-y: auto; display: grid; gap: 8px; padding: 12px 8px; border: 1px solid #ffffff20; border-radius: 18px; background: #101722d9; box-shadow: 0 12px 36px #0006; backdrop-filter: blur(18px); pointer-events: auto }
+.control-button { min-height: 62px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; border: 0; border-radius: 11px; background: transparent; color: #e8edf5; font-size: 11px; cursor: pointer }
+.control-button:hover { background: #ffffff14 }
+.control-icon { font-size: 23px; line-height: 1 }
+.keyboard-panel { position: absolute; z-index: 12; left: 50%; bottom: 20px; transform: translateX(-50%); width: min(460px, calc(100% - 24px)); display: flex; align-items: center; gap: 8px; padding: 10px; background: #202020ee; border: 1px solid #ffffff35; border-radius: 14px; backdrop-filter: blur(12px); touch-action: auto }
+.keyboard-panel[hidden] { display: none }
+.keyboard-panel input { min-width: 0; flex: 1; width: 0; padding: 10px; border: 1px solid #ffffff35; border-radius: 8px; background: #111; color: #fff; font: inherit; font-size: 16px; touch-action: auto }
+.keyboard-panel .keyboard-send { background: #2563eb; border-color: #2563eb }
+.remote audio { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none }
 
-.remote{position:relative;width:100%;height:100dvh;overflow:hidden;background:#090b10;isolation:isolate;touch-action:none;overscroll-behavior:none}
-.screen-stage{position:absolute;inset:58px 108px 0 0;display:grid;place-items:center;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#273247 0%,#151b28 48%,#090b10 100%)}
-.screen-backdrop,.screen-backdrop-canvas{position:absolute;inset:-28px;width:calc(100% + 56px);height:calc(100% + 56px);object-fit:cover;filter:blur(28px) brightness(.34) saturate(.78);transform:scale(1.06);pointer-events:none}
-.screen-backdrop-canvas{display:none}
-.screen-foreground{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;object-position:center}
-.remote-video{z-index:1;pointer-events:none}
-.screen-input{z-index:2;touch-action:none}
-.remote.transport-websocket .screen-backdrop{display:none}
-.remote.transport-websocket .screen-backdrop-canvas{display:block}
-.remote.transport-websocket .remote-video{display:none}
-.status{position:absolute;left:12px;bottom:12px;z-index:4;color:#ffffff90;font-size:11px;pointer-events:none}
-.remote-header{position:absolute;z-index:8;top:0;left:0;right:0;min-height:58px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:9px 18px;background:linear-gradient(180deg,#0b0e16ed,#0b0e16a8);border-bottom:1px solid #ffffff12;backdrop-filter:blur(14px)}
-.remote-brand,.remote-actions{display:flex;align-items:center;gap:12px}
-.remote-brand strong{font-size:17px;letter-spacing:.01em}
-.connection-state{color:#b7c5d8;font-size:12px;max-width:34vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.remote-actions button,.keyboard-panel button{border:1px solid #ffffff24;border-radius:9px;padding:8px 12px;background:#ffffff12;color:#fff;cursor:pointer}
-.remote-actions button:disabled,.keyboard-panel button:disabled{opacity:.45;cursor:not-allowed}
-.audio-trigger[aria-pressed="true"]{border-color:#36a269;color:#8ee0b2}
-.remote-controls{position:absolute;z-index:9;inset:68px 14px 14px auto;display:flex;align-items:center;pointer-events:none}
-.desktop-controls{width:76px;max-height:100%;overflow-y:auto;display:grid;gap:8px;padding:12px 8px;border:1px solid #ffffff20;border-radius:18px;background:#101722d9;box-shadow:0 12px 36px #0006;backdrop-filter:blur(18px);pointer-events:auto}
-.control-button{min-height:62px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;border:0;border-radius:11px;background:transparent;color:#e8edf5;font-size:11px;cursor:pointer}
-.control-button:hover{background:#ffffff14}.control-icon{font-size:23px;line-height:1}
-.mobile-assistive{display:none;pointer-events:auto}
-.keyboard-panel{position:absolute;z-index:12;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));display:flex;gap:8px;padding:10px;background:#202020ee;border:1px solid #ffffff35;border-radius:14px;backdrop-filter:blur(12px)}
-.keyboard-panel input{min-width:0;flex:1;padding:10px;border:1px solid #ffffff35;border-radius:8px;background:#111;color:#fff}
-.remote audio{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
-@media(max-width:767px){
- .remote{height:100dvh}.remote-header{min-height:48px;padding:max(7px,env(safe-area-inset-top)) 10px 7px;gap:6px;background:linear-gradient(180deg,#090c13d9,#090c1370)}
- .remote-brand{gap:8px}.remote-brand strong{font-size:14px}.connection-state{max-width:26vw;font-size:10px}
- .remote-actions{gap:5px}.remote-actions button{padding:7px 8px;font-size:11px}.remote-actions .logout-trigger{display:none}
- .remote-controls{inset:auto 12px 18% auto}.desktop-controls{display:none}
- .mobile-assistive{position:relative;display:block;width:48px;height:48px;touch-action:none}
- .assistive-trigger{width:48px;height:48px;display:grid;place-items:center;border:1px solid #ffffff55;border-radius:50%;background:#202631e8;box-shadow:0 5px 20px #0008;cursor:grab}
- .assistive-dot{width:22px;height:22px;border:4px solid #aab4c3;border-radius:50%;background:#f4f6f9;box-shadow:0 0 0 2px #414b5a}
- .mobile-control-menu{position:absolute;right:0;bottom:58px;width:min(224px,calc(100vw - 28px));display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:10px;border:1px solid #ffffff24;border-radius:16px;background:#111722f2;box-shadow:0 12px 36px #0009;backdrop-filter:blur(18px)}
- .mobile-control-menu button{display:flex;align-items:center;gap:8px;min-height:42px;padding:8px 10px;border:0;border-radius:9px;background:#ffffff12;color:#fff;font-size:12px;text-align:left}
-}
+/* Mobile: the only persistent UI is the projection and a draggable button.
+   The projection stays at its pre-keyboard height; only the input overlay
+   follows the bottom of the real visual viewport. */
+/* Aligned projection uses CSS. A panned visual viewport is fitted as
+   a complete rectangle; only keyboard input freezes its original size. */
+.remote-mobile { inset: 0; width: 100%; height: 100dvh }
+.remote-mobile.remote-viewport-adjusted { inset: auto; left: var(--remote-left, 0px); top: var(--remote-top, 0px); width: min(100%, var(--remote-width, 100%)); height: min(100dvh, var(--remote-stage-height, 100dvh)) }
+.remote-mobile.remote-keyboard-active { inset: auto; left: var(--remote-left, 0px); top: var(--remote-top, 0px); width: var(--remote-width, 100%); height: var(--remote-stage-height, 100dvh) }
+.remote-mobile .remote-header, .remote-mobile .desktop-controls { display: none }
+.remote-mobile .screen-stage { inset: 0; min-width: 0; min-height: 0 }
+.remote-mobile .keyboard-panel { bottom: calc(var(--remote-keyboard-offset, 0px) + max(8px, env(safe-area-inset-bottom))); width: min(460px, calc(100% - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right)))); padding: 8px; gap: 6px }
+.remote-mobile .keyboard-panel button { padding: 9px 10px; font-size: 13px }
+.remote-mobile .remote-controls { inset: var(--remote-visible-top, 0px) var(--remote-visible-right, 0px) var(--remote-visible-bottom, 0px) var(--remote-visible-left, 0px); padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); display: block }
+.remote-mobile .remote-controls.controls-hidden { display: none }
+.assistive-trigger { position: absolute; z-index: 2; width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid #ffffff55; border-radius: 50%; background: #202631d9; box-shadow: 0 5px 20px #0008; cursor: grab; opacity: .78; touch-action: none; pointer-events: auto }
+.assistive-trigger:active, .assistive-trigger.menu-open { opacity: 1; cursor: grabbing }
+.assistive-dot { width: 22px; height: 22px; border: 4px solid #aab4c3; border-radius: 50%; background: #f4f6f9; box-shadow: 0 0 0 2px #414b5a; pointer-events: none }
+.mobile-menu-backdrop { position: absolute; inset: 0; pointer-events: auto; touch-action: manipulation }
+.mobile-control-menu { position: absolute; z-index: 3; display: grid; gap: 10px; padding: 12px; overflow: auto; overscroll-behavior: contain; border: 1px solid #ffffff24; border-radius: 16px; background: #111722f5; box-shadow: 0 12px 36px #0009; backdrop-filter: blur(18px); pointer-events: auto; touch-action: pan-y }
+.mobile-status { min-width: 0; overflow-wrap: anywhere; font-size: 11px; color: #b7c5d8; line-height: 1.5 }
+.mobile-status span { display: block; margin-top: 3px }
+.mobile-action-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px }
+.mobile-control-menu button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-width: 0; min-height: 46px; padding: 7px 5px; border: 1px solid transparent; border-radius: 9px; background: #ffffff12; color: #fff; font-size: 12px; text-align: center; cursor: pointer }
+.mobile-control-menu button span { font-size: 20px; line-height: 1 }
+.mobile-page-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; border-top: 1px solid #ffffff18; padding-top: 9px }
+.remote-audio-error { position: absolute; left: 50%; top: max(12px, env(safe-area-inset-top)); z-index: 15; transform: translateX(-50%); width: min(90%, 380px); padding: 10px 12px; background: #422326ee; border: 1px solid #f8717160; border-radius: 9px; color: #f8caca; font-size: 13px; cursor: pointer; display: flex; gap: 12px; align-items: center; justify-content: space-between }
+
+.remote-audio-error button { flex: none; border: 0; color: inherit; background: transparent; cursor: pointer; font-size: 20px; padding: 0 4px }

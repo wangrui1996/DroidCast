@@ -65,7 +65,9 @@ func Open(path string) (*Store, error) {
 		`CREATE TABLE IF NOT EXISTS user_device_quality_limits (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device_id TEXT NOT NULL, max_quality TEXT NOT NULL DEFAULT '1080p', updated_at TEXT NOT NULL, PRIMARY KEY(user_id, device_id))`,
 		`CREATE TABLE IF NOT EXISTS user_device_quality_preferences (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, device_id TEXT NOT NULL, preferred_quality TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(user_id, device_id))`,
 		`CREATE TABLE IF NOT EXISTS wireless_devices (tcp_serial TEXT PRIMARY KEY, usb_serial TEXT NOT NULL, android_serial TEXT NOT NULL DEFAULT '', ip_address TEXT NOT NULL, port INTEGER NOT NULL, created_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS device_preferences (device_id TEXT PRIMARY KEY, ignored INTEGER NOT NULL DEFAULT 0 CHECK(ignored IN (0,1)))`,
 		`CREATE TABLE IF NOT EXISTS device_security (device_id TEXT PRIMARY KEY, pin TEXT NOT NULL DEFAULT '', auto_unlock INTEGER NOT NULL DEFAULT 0, unlock_strategy TEXT NOT NULL DEFAULT 'auto', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		unlockSchema,
 	} {
 		if _, err = db.Exec(q); err != nil {
 			db.Close()
@@ -439,7 +441,7 @@ func (s *Store) DevicesForUser(ctx context.Context, userID int64) ([]string, err
 }
 func (s *Store) HasDevice(ctx context.Context, userID int64, deviceID string) bool {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM user_devices WHERE user_id=? AND device_id=?`, userID, deviceID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM user_devices d JOIN users u ON u.id=d.user_id WHERE d.user_id=? AND d.device_id=? AND u.active=1`, userID, deviceID).Scan(&n)
 	return err == nil
 }
 func (s *Store) SetDefaultDevice(ctx context.Context, userID int64, deviceID string) error {
@@ -462,7 +464,7 @@ func (s *Store) DefaultDevice(ctx context.Context, userID int64, out *string) er
 }
 
 // SaveWirelessDevice persists a TCP ADB endpoint discovered through an
-// authorized USB connection. The TCP serial is the stable reconnect target.
+// authorized USB connection. The address is a reconnect hint, not a physical identity.
 func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error {
 	if strings.TrimSpace(d.AndroidSerial) == "" || strings.TrimSpace(d.TCPSerial) == "" || strings.TrimSpace(d.USBSerial) == "" || d.Port < 1 || d.Port > 65535 {
 		return errors.New("invalid wireless device configuration")
@@ -473,6 +475,10 @@ func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error 
 	}
 	defer tx.Rollback()
 
+	// Keep only the newest reconnect endpoint for this physical device.
+	if _, err = tx.ExecContext(ctx, "DELETE FROM wireless_devices WHERE android_serial=? AND tcp_serial<>?", d.AndroidSerial, d.TCPSerial); err != nil {
+		return err
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO wireless_devices(tcp_serial, usb_serial, android_serial, ip_address, port, created_at)
@@ -488,34 +494,16 @@ func (s *Store) SaveWirelessDevice(ctx context.Context, d WirelessDevice) error 
 		return err
 	}
 
-	// Grants and default-device preferences use Android's stable ro.serialno,
-	// never the transient USB serial or IP:port ADB endpoint.
-	for _, oldID := range []string{d.USBSerial, d.TCPSerial} {
-		if oldID == d.AndroidSerial {
-			continue
-		}
-		_, err = tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO user_devices(user_id, device_id, created_at)
-			SELECT user_id, ?, created_at FROM user_devices WHERE device_id=?`,
-			d.AndroidSerial, oldID)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM user_devices WHERE device_id=?`, oldID)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE users SET default_device_id=? WHERE default_device_id=?`, d.AndroidSerial, oldID)
-		if err != nil {
-			return err
-		}
-	}
+	// Reconnection addresses are not evidence of ownership of legacy
+	// endpoint-keyed settings. Never migrate grants, PINs or quality settings
+	// on the basis of a current USB serial or IP address.
+
 	return tx.Commit()
 }
 
 // ListWirelessDevices returns the saved TCP ADB endpoints for startup recovery.
 func (s *Store) ListWirelessDevices(ctx context.Context) ([]WirelessDevice, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT tcp_serial, usb_serial, android_serial, ip_address, port, created_at FROM wireless_devices ORDER BY tcp_serial`)
+	rows, err := s.db.QueryContext(ctx, `SELECT tcp_serial, usb_serial, android_serial, ip_address, port, created_at FROM wireless_devices ORDER BY created_at, tcp_serial`)
 	if err != nil {
 		return nil, err
 	}
@@ -531,38 +519,6 @@ func (s *Store) ListWirelessDevices(ctx context.Context) ([]WirelessDevice, erro
 		result = append(result, d)
 	}
 	return result, rows.Err()
-}
-
-// MigrateDeviceIDs replaces legacy ADB endpoint identifiers with verified
-// Android physical serials while preserving user grants and default devices.
-func (s *Store) MigrateDeviceIDs(ctx context.Context, aliases map[string]string) error {
-	if len(aliases) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	for oldID, newID := range aliases {
-		oldID, newID = strings.TrimSpace(oldID), strings.TrimSpace(newID)
-		if oldID == "" || newID == "" || oldID == newID {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO user_devices(user_id, device_id, created_at)
-			SELECT user_id, ?, created_at FROM user_devices WHERE device_id=?`, newID, oldID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM user_devices WHERE device_id=?`, oldID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET default_device_id=? WHERE default_device_id=?`, newID, oldID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }
 
 // SetUserActive changes a user's login permission without touching profile or device grants.
@@ -591,6 +547,9 @@ func (s *Store) SetUserActive(ctx context.Context, userID int64, active bool) er
 // DeviceSecurityStatus contains only non-secret device security metadata.
 // The PIN itself is never included in API-facing structures.
 type DeviceSecurityStatus struct {
+	Block         string `json:"block,omitempty"`
+	LastResult    string `json:"lastResult,omitempty"`
+	AttemptedAt   string `json:"attemptedAt,omitempty"`
 	DeviceID      string `json:"deviceId"`
 	PINConfigured bool   `json:"pinConfigured"`
 	AutoUnlock    bool   `json:"autoUnlock"`
@@ -602,20 +561,21 @@ type DeviceSecurityStatus struct {
 // automatic unlock is enabled. It never returns the PIN value.
 func (s *Store) GetDeviceSecurityStatus(ctx context.Context, deviceID string) (DeviceSecurityStatus, error) {
 	var result DeviceSecurityStatus
-	var pin string
 	var autoUnlock int
 	var updatedAt string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT device_id, pin, auto_unlock, unlock_strategy, updated_at FROM device_security WHERE device_id=?`,
+		`SELECT device_id, pin<>'', auto_unlock, unlock_strategy, updated_at,
+ COALESCE(block,''),COALESCE(last_result,''),COALESCE(attempted_at,'')
+ FROM device_security LEFT JOIN unlock_guard USING(device_id) WHERE device_id=?`,
 		strings.TrimSpace(deviceID),
-	).Scan(&result.DeviceID, &pin, &autoUnlock, &result.StrategyID, &updatedAt)
+	).Scan(&result.DeviceID, &result.PINConfigured, &autoUnlock, &result.StrategyID, &updatedAt, &result.Block, &result.LastResult, &result.AttemptedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return DeviceSecurityStatus{DeviceID: strings.TrimSpace(deviceID), StrategyID: "auto"}, nil
 		}
 		return DeviceSecurityStatus{}, err
 	}
-	result.PINConfigured = pin != ""
+
 	result.AutoUnlock = autoUnlock == 1
 	result.UpdatedAt = updatedAt
 	return result, nil
@@ -642,7 +602,7 @@ func (s *Store) SetDevicePIN(ctx context.Context, deviceID, pin string) error {
 		INSERT INTO device_security(device_id, pin, auto_unlock, unlock_strategy, created_at, updated_at)
 		VALUES(?, ?, 0, 'auto', ?, ?)
 		ON CONFLICT(device_id) DO UPDATE SET
-			pin=excluded.pin,
+			pin=excluded.pin,auto_unlock=0,
 			updated_at=excluded.updated_at`,
 		deviceID, pin, now, now,
 	)
@@ -673,16 +633,6 @@ func (s *Store) SetDeviceUnlockStrategy(ctx context.Context, deviceID, strategyI
 	return err
 }
 
-// DeviceUnlockStrategy returns the selected strategy for trusted backend execution.
-func (s *Store) DeviceUnlockStrategy(ctx context.Context, deviceID string) (string, error) {
-	var strategyID string
-	err := s.db.QueryRowContext(ctx, `SELECT unlock_strategy FROM device_security WHERE device_id=?`, strings.TrimSpace(deviceID)).Scan(&strategyID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "auto", nil
-	}
-	return strategyID, err
-}
-
 // SetDeviceAutoUnlock updates the automatic-unlock preference. Enabling it
 // requires a previously configured PIN.
 func (s *Store) SetDeviceAutoUnlock(ctx context.Context, deviceID string, enabled bool) error {
@@ -710,17 +660,6 @@ func (s *Store) SetDeviceAutoUnlock(ctx context.Context, deviceID string, enable
 		return sql.ErrNoRows
 	}
 	return nil
-}
-
-// DevicePIN returns the PIN for trusted backend automation only.
-// Do not expose this method through HTTP handlers or log its return value.
-func (s *Store) DevicePIN(ctx context.Context, deviceID string) (string, error) {
-	var pin string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT pin FROM device_security WHERE device_id=? AND auto_unlock=1`,
-		strings.TrimSpace(deviceID),
-	).Scan(&pin)
-	return pin, err
 }
 
 // DeviceVideoQuality stores a user's optional preference and administrator-set

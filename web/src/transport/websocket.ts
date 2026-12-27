@@ -1,4 +1,5 @@
-import type { ControlEvent, TransportClient, VideoPacket } from './types';
+import type { AudioStatusListener, ControlEvent, TransportClient, VideoPacket } from './types';
+import { audioCommand } from './types';
 import { websocketUrl } from '../config/runtime';
 import { OpusAudioPlayer } from './audio';
 
@@ -53,7 +54,13 @@ export class WebSocketClient implements TransportClient {
   private reconnectDelay = 1_000;
   private opening?: Promise<void>;
   private audioEnabled = false;
-  private audioPlayer = new OpusAudioPlayer();
+  private audioReady = false;
+  private audioGeneration = 0;
+  private audioStatus?: AudioStatusListener;
+  private audioPlayer = new OpusAudioPlayer(
+    () => { if (this.audioReady) this.audioStatus?.({ state: 'playing' }); },
+    error => this.failAudio(error),
+  );
 
   async connect(): Promise<void> {
     if (this.socket?.readyState === WebSocket.OPEN) return;
@@ -82,19 +89,23 @@ export class WebSocketClient implements TransportClient {
       }, CONNECT_TIMEOUT_MS);
 
       socket.onopen = () => {
+        if (this.socket !== socket || this.closedByClient) { socket.close(); reject(new Error('WebSocket connection cancelled')); return; }
         opened = true;
         window.clearTimeout(timeout);
         this.reconnectDelay = 1_000;
         this.statusCallback?.('视频通道已连接，等待手机画面');
-        if (this.audioEnabled) socket.send(JSON.stringify({ type: 'audio', action: 'subscribe' }));
+        if (this.audioReady) {
+          try { this.sendAudioCommand(true); this.audioStatus?.({ state: 'waiting' }); }
+          catch (error) { this.failAudio(error); }
+        }
         resolve();
       };
 
       socket.onmessage = event => {
-        if (!(event.data instanceof ArrayBuffer)) return;
+        if (this.socket !== socket || !(event.data instanceof ArrayBuffer)) return;
         const bytes = new Uint8Array(event.data);
         if (bytes.byteLength >= 4 && bytes[0] === 0x52 && bytes[1] === 0x43 && bytes[2] === 0x41 && bytes[3] === 0x31) {
-          void this.handleAudioMessage(event.data);
+          this.handleAudioMessage(event.data);
           return;
         }
         try {
@@ -113,8 +124,15 @@ export class WebSocketClient implements TransportClient {
 
       socket.onclose = () => {
         window.clearTimeout(timeout);
-        if (this.socket === socket) this.socket = undefined;
         if (!opened) reject(new Error('WebSocket connection closed before opening'));
+        if (this.socket !== socket) return;
+        this.socket = undefined;
+        if (!this.closedByClient && this.audioReady) {
+          try {
+            this.audioPlayer.resetStream();
+            this.audioStatus?.({ state: 'waiting', message: '等待音频重新连接' });
+          } catch (error) { this.failAudio(error); }
+        }
         if (!this.closedByClient) {
           this.statusCallback?.('视频通道断开，正在自动重连');
           this.scheduleReconnect();
@@ -139,20 +157,19 @@ export class WebSocketClient implements TransportClient {
 
   async disconnect(): Promise<void> {
     this.closedByClient = true;
-    this.audioEnabled = false;
-    await this.audioPlayer.close();
+    this.disableAudio();
     if (this.reconnectTimer !== undefined) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
     const socket = this.socket;
     this.socket = undefined;
-    if (socket && socket.readyState < WebSocket.CLOSING) {
-      socket.close(1000, 'client disconnect');
-    }
+    if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'client disconnect');
+    await this.audioPlayer.close();
   }
 
-  private async handleAudioMessage(buffer: ArrayBuffer): Promise<void> {
+  private handleAudioMessage(buffer: ArrayBuffer): void {
+    if (!this.audioReady) return;
     try {
       if (buffer.byteLength < AUDIO_HEADER_SIZE) throw new Error('音频数据头不完整');
       const view = new DataView(buffer);
@@ -161,30 +178,61 @@ export class WebSocketClient implements TransportClient {
       const pts = Number(view.getBigUint64(12, false));
       const size = view.getUint32(20, false);
       if (!size || size !== buffer.byteLength - AUDIO_HEADER_SIZE) throw new Error('音频数据长度错误');
-      if (this.audioEnabled) {
-        await this.audioPlayer.push({
-          data: new Uint8Array(buffer, AUDIO_HEADER_SIZE, size),
-          pts, sampleRate, channels: view.getUint8(6),
-        });
-      }
+      this.audioPlayer.push({
+        data: new Uint8Array(buffer, AUDIO_HEADER_SIZE, size),
+        pts, sampleRate, channels: view.getUint8(6),
+      });
     } catch (error) {
-      console.error('[audio] packet handling failed', error);
-      this.statusCallback?.(error instanceof Error ? error.message : '音频处理失败');
+      this.failAudio(error);
     }
   }
 
-  setAudioEnabled(enabled: boolean): void {
-    this.audioEnabled = enabled;
-    if (this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify({ type: 'audio', action: enabled ? 'subscribe' : 'unsubscribe' }));
-    }
-    if (!enabled) void this.audioPlayer.close();
+  private sendAudioCommand(enabled: boolean): void {
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(audioCommand(enabled));
   }
 
-  sendControl(event: ControlEvent): void {
+  private disableAudio(): void {
+    ++this.audioGeneration;
+    this.audioEnabled = this.audioReady = false;
+    this.audioPlayer.stop();
+    try { this.sendAudioCommand(false); } catch (error) { console.warn('[audio] unsubscribe failed', error); }
+    this.audioStatus?.({ state: 'off' });
+  }
+
+  private failAudio(error: unknown): void {
+    if (!this.audioEnabled) return;
+    this.disableAudio();
+    void this.audioPlayer.close().catch(cause => console.warn('[audio] close failed', cause));
+    const message = error instanceof Error ? error.message : '音频处理失败';
+    console.error('[audio]', error);
+    this.audioStatus?.({ state: 'error', message });
+  }
+
+  async setAudioEnabled(enabled: boolean): Promise<void> {
+    if (!enabled) { this.disableAudio(); return; }
+    if (this.audioEnabled) return;
+    this.audioEnabled = true;
+    const generation = ++this.audioGeneration;
+    this.audioStatus?.({ state: 'starting' });
+    try {
+      await this.audioPlayer.start();
+      if (generation !== this.audioGeneration) return;
+      this.audioReady = true;
+      this.audioStatus?.({ state: 'waiting' });
+      this.sendAudioCommand(true);
+    } catch (error) {
+      if (generation === this.audioGeneration) this.failAudio(error);
+    }
+  }
+
+  onAudioStatus(callback: AudioStatusListener): void { this.audioStatus = callback; }
+
+  sendControl(event: ControlEvent): boolean {
     if (this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(event));
+      return true;
     }
+    return false;
   }
 
   onVideoPacket(callback: (packet: VideoPacket) => void): void {

@@ -5,14 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Device struct {
-	// Serial is the stable device ID exposed to users and permission APIs.
+	// Serial is the raw ADB endpoint in scan results, and the stable physical
+	// device ID after device-layer aggregation.
 	Serial           string `json:"serial"`
+	TransportID      string `json:"-"` // ADB transport instance; never a public device ID.
 	IdentityVerified bool   `json:"identityVerified"`
 	ActiveSerial     string `json:"activeSerial,omitempty"`
 	USBSerial        string `json:"usbSerial,omitempty"`
@@ -26,6 +31,24 @@ type Device struct {
 	ConnectionType   string `json:"connectionType"`
 }
 
+// Selector pins commands to the current ADB transport instance, not a reusable IP.
+func (d Device) Selector() string {
+	if d.TransportID != "" {
+		return "transport:" + d.TransportID
+	}
+	if d.ActiveSerial != "" {
+		return d.ActiveSerial
+	}
+	return d.Serial
+}
+
+func selectorArgs(serial string) []string {
+	if strings.HasPrefix(serial, "transport:") {
+		return []string{"-t", strings.TrimPrefix(serial, "transport:")}
+	}
+	return []string{"-s", serial}
+}
+
 type Client interface {
 	StartServer(context.Context) error
 	Devices(context.Context) ([]Device, error)
@@ -37,7 +60,11 @@ type Client interface {
 	RemoveForward(context.Context, string, string) error
 }
 
-type ExecClient struct{ Path string }
+type ExecClient struct {
+	Path         string
+	VendorKeyDir string
+	lifecycle    sync.RWMutex
+}
 
 func New(path string) *ExecClient { return &ExecClient{Path: path} }
 
@@ -45,10 +72,19 @@ func New(path string) *ExecClient { return &ExecClient{Path: path} }
 func (c *ExecClient) ExecutablePath() string { return c.Path }
 
 func (c *ExecClient) command(ctx context.Context, args ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, c.Path, args...)
+	cmd := exec.CommandContext(ctx, c.Path, args...)
+	if c.VendorKeyDir != "" {
+		cmd.Env = append(os.Environ(), "ADB_VENDOR_KEYS="+c.VendorKeyDir)
+	}
+	return cmd
 }
 
 func (c *ExecClient) run(ctx context.Context, args ...string) ([]byte, error) {
+	c.lifecycle.RLock()
+	defer c.lifecycle.RUnlock()
+	return c.runUnlocked(ctx, args...)
+}
+func (c *ExecClient) runUnlocked(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := c.command(ctx, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -85,7 +121,7 @@ func (c *ExecClient) Devices(ctx context.Context) ([]Device, error) {
 }
 
 func parseDevices(output string) []Device {
-	var devices []Device
+	devices := []Device{}
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -97,7 +133,7 @@ func parseDevices(output string) []Device {
 			continue
 		}
 		d := Device{Serial: fields[0], ActiveSerial: fields[0], State: fields[1], ConnectionType: "usb"}
-		if strings.Contains(d.Serial, ":") {
+		if strings.Contains(d.Serial, ":") || strings.HasSuffix(strings.TrimSuffix(d.Serial, "."), "._adb-tls-connect._tcp") {
 			d.ConnectionType = "tcp"
 			d.TCPSerial = d.Serial
 		} else {
@@ -109,6 +145,10 @@ func parseDevices(output string) []Device {
 				continue
 			}
 			switch kv[0] {
+			case "transport_id":
+				if id, err := strconv.ParseUint(kv[1], 10, 64); err == nil && id > 0 {
+					d.TransportID = kv[1]
+				}
 			case "product":
 				d.Product = kv[1]
 			case "model":
@@ -138,7 +178,7 @@ func (c *ExecClient) TCPIP(ctx context.Context, serial string, port int) error {
 	if port < 1 || port > 65535 {
 		return errors.New("invalid TCP ADB port")
 	}
-	_, err := c.run(ctx, "-s", serial, "tcpip", fmt.Sprint(port))
+	_, err := c.run(ctx, append(selectorArgs(serial), "tcpip", fmt.Sprint(port))...)
 	return err
 }
 
@@ -154,7 +194,7 @@ func (c *ExecClient) Shell(ctx context.Context, serial string, args ...string) (
 	if serial == "" {
 		return nil, errors.New("ADB serial is required")
 	}
-	cmdArgs := []string{"-s", serial, "shell"}
+	cmdArgs := append(selectorArgs(serial), "shell")
 	cmdArgs = append(cmdArgs, args...)
 	return c.run(ctx, cmdArgs...)
 }
@@ -163,12 +203,12 @@ func (c *ExecClient) Push(ctx context.Context, serial, local, remote string) err
 	if serial == "" {
 		return errors.New("ADB serial is required")
 	}
-	_, err := c.run(ctx, "-s", serial, "push", local, remote)
+	_, err := c.run(ctx, append(selectorArgs(serial), "push", local, remote)...)
 	return err
 }
 
 func (c *ExecClient) Forward(ctx context.Context, serial, remote string) (string, error) {
-	out, err := c.run(ctx, "-s", serial, "forward", "tcp:0", remote)
+	out, err := c.run(ctx, append(selectorArgs(serial), "forward", "tcp:0", remote)...)
 	if err != nil {
 		return "", err
 	}
@@ -176,7 +216,7 @@ func (c *ExecClient) Forward(ctx context.Context, serial, remote string) (string
 }
 
 func (c *ExecClient) RemoveForward(ctx context.Context, serial, local string) error {
-	_, err := c.run(ctx, "-s", serial, "forward", "--remove", local)
+	_, err := c.run(ctx, append(selectorArgs(serial), "forward", "--remove", local)...)
 	return err
 }
 
@@ -203,4 +243,14 @@ func WaitForDevice(ctx context.Context, c Client, serial string, timeout time.Du
 		case <-ticker.C:
 		}
 	}
+}
+
+func (c *ExecClient) RestartServer(ctx context.Context) error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if _, err := c.runUnlocked(ctx, "kill-server"); err != nil {
+		return err
+	}
+	_, err := c.runUnlocked(ctx, "start-server")
+	return err
 }

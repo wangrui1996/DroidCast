@@ -19,6 +19,7 @@ type VideoPacket struct {
 	Data     []byte
 	PTS      time.Duration
 	KeyFrame bool
+	Config   bool // Scrcpy codec configuration packet (internal only)
 	Codec    string
 }
 
@@ -42,11 +43,26 @@ type ControlEvent struct {
 
 type ControlHandler func(context.Context, ControlEvent) error
 
+// Unlock owns a bounded asynchronous job tied to the control channel.
+// All other events must finish within the normal two-second write budget.
+func (h ControlHandler) Dispatch(channel context.Context, event ControlEvent) error {
+	if event.Type == "system" && event.Action == "unlock" {
+		return h(channel, event)
+	}
+	ctx, cancel := context.WithTimeout(channel, 2*time.Second)
+	defer cancel()
+	return h(ctx, event)
+}
+
 type Server interface {
 	Mount(*http.ServeMux)
 	PublishVideo(context.Context, VideoPacket) error
 	PublishAudio(context.Context, AudioPacket) error
 	Close() error
+	ViewerCount() int
+	ResetVideoCache()
+	DropSubscribers()
+	WaitVideoReady(context.Context) error
 }
 
 // MarshalVideoPacket defines the binary WebSocket envelope used by the browser.

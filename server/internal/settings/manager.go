@@ -2,12 +2,16 @@ package settings
 
 import (
 	"context"
+	"remote-control/server/internal/adb"
+	"strings"
+	"sync"
 	"sync/atomic"
 )
 
 type Manager struct {
-	store   *Store
-	current atomic.Pointer[Settings]
+	updateMu sync.Mutex
+	store    *Store
+	current  atomic.Pointer[Settings]
 }
 
 func NewManager(store *Store, initial Settings) *Manager {
@@ -24,8 +28,15 @@ func (m *Manager) Get() Settings {
 	return clone(*p)
 }
 func (m *Manager) Update(ctx context.Context, next Settings) error {
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+	next.NetworkScanCIDR = strings.TrimSpace(next.NetworkScanCIDR)
 	if err := next.Validate(); err != nil {
 		return err
+	}
+	if next.NetworkScanCIDR != "" {
+		p, _ := adb.DiscoveryPrefix(next.NetworkScanCIDR)
+		next.NetworkScanCIDR = p.String()
 	}
 	// Persist first: a failed write must never expose an unpersisted runtime state.
 	if err := m.store.Save(ctx, next); err != nil {

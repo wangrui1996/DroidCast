@@ -1,0 +1,14 @@
+services:
+  droidcast:
+    image: ${DROIDCAST_IMAGE:-wangjui/droidcast:latest}
+    container_name: droidcast
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+      - ./adb:/root/.android
+      - /dev/bus/usb:/dev/bus/usb
+    device_cgroup_rules:
+      - "c 189:* rmw"

@@ -30,12 +30,11 @@ func ExtractH264ParameterSets(data []byte) ([]byte, []byte) {
 			end--
 		}
 		if nalStart < end {
-			nal := append([]byte(nil), data[nalStart:end]...)
-			switch nal[0] & 0x1f {
+			switch data[nalStart] & 0x1f {
 			case 7:
-				sps = nal
+				sps = append([]byte(nil), data[nalStart:end]...)
 			case 8:
-				pps = nal
+				pps = append([]byte(nil), data[nalStart:end]...)
 			}
 		}
 		i = next

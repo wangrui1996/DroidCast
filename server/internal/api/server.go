@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"remote-control/server/internal/accounts"
 	"remote-control/server/internal/adb"
+	"remote-control/server/internal/adbkeys"
 	"remote-control/server/internal/auth"
 	"remote-control/server/internal/config"
 	"remote-control/server/internal/device"
@@ -28,6 +29,8 @@ import (
 )
 
 type Server struct {
+	adbKeys       *adbkeys.Manager
+	restartADB    func(context.Context) error
 	cfg           config.Config
 	transport     transport.Server
 	deviceManager device.HTTPManager
@@ -38,15 +41,16 @@ type Server struct {
 	mailMu        sync.Mutex
 	lastMail      map[string]time.Time
 
-	videoJoinMu       sync.Mutex
-	pendingVideoJoins map[string]int
+	projectionMu         sync.Mutex
+	projectionAdmissions int
+	projectionDeadline   time.Time
+	projectionGeneration uint64
 }
 
 func New(cfg config.Config, t transport.Server, manager device.HTTPManager, runtimeSettings *settings.Manager, accountStore *accounts.Store) *Server {
 	return &Server{
 		cfg: cfg, transport: t, deviceManager: manager, settings: runtimeSettings,
 		sessions: auth.NewManager(), adminToken: cfg.AdminToken, accounts: accountStore, lastMail: make(map[string]time.Time),
-		pendingVideoJoins: make(map[string]int),
 	}
 }
 
@@ -69,21 +73,23 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("/api/device/connect", s.handleDeviceConnect)
 	protected.HandleFunc("/api/device/disconnect", s.handleDeviceDisconnect)
 	admin := http.NewServeMux()
+	admin.HandleFunc("/api/admin/adb/keys", s.handleADBKeys)
+	admin.HandleFunc("/api/admin/adb/keys/", s.handleADBKeyResource)
 	admin.HandleFunc("/api/admin/settings", s.handleAdminSettings)
 	admin.HandleFunc("/api/admin/settings/email/test", s.handleAdminEmailTest)
 	admin.HandleFunc("/api/admin/devices", s.handleAdminDevices)
 	admin.HandleFunc("/api/admin/unlock-strategies", s.handleAdminUnlockStrategies)
 	admin.HandleFunc("/api/admin/devices/scan", s.handleAdminDeviceScan)
 	admin.HandleFunc("/api/admin/devices/tcp/enable", s.handleAdminEnableTCP)
-	admin.HandleFunc("/api/admin/devices/", s.handleAdminDeviceSecurity)
+	admin.HandleFunc("/api/admin/devices/", s.handleAdminDeviceResource)
 	admin.HandleFunc("/api/admin/users", s.handleAdminUsers)
 	admin.HandleFunc("/api/admin/users/", s.handleAdminUserDevices)
 	mux.Handle("/api/admin/", s.requireAdmin(admin))
 	if s.transport != nil {
 		transportMux := http.NewServeMux()
 		s.transport.Mount(transportMux)
-		mux.Handle("/ws", s.requireDeviceAccess(s.requireSession(transportMux)))
-		mux.Handle("/api/webrtc/", s.requireDeviceAccess(s.requireSession(transportMux)))
+		mux.Handle("/ws", s.projectionTransport(s.requireDeviceAccess(s.requireSession(transportMux))))
+		mux.Handle("/api/webrtc/", s.projectionTransport(s.requireDeviceAccess(s.requireSession(transportMux))))
 	}
 	mux.Handle("/api/", s.requireSession(protected))
 	mux.Handle("/", http.FileServer(http.Dir("./web/dist")))
@@ -410,37 +416,39 @@ func (s *Server) defaultDeviceForSession(r *http.Request, sess auth.Session) str
 func (s *Server) accountsDefault(ctx context.Context, id int64, out *string) error {
 	return s.accounts.DefaultDevice(ctx, id, out)
 }
-func (s *Server) syncVerifiedDeviceIDs(ctx context.Context) error {
-	snapshot := s.deviceManager.Status()
-	aliases := make(map[string]string)
-	for _, d := range snapshot.Devices {
-		if !d.IdentityVerified || d.Serial == "" {
-			continue
-		}
-		for _, alias := range []string{d.ActiveSerial, d.USBSerial, d.TCPSerial} {
-			if alias != "" && alias != d.Serial {
-				aliases[alias] = d.Serial
-			}
+
+// verifiedDevice returns only current physical identities. A diagnostic
+// endpoint is never a grant target, even if an old DB row matches it.
+func verifiedDevice(devices []adb.Device, id string) bool {
+	for _, d := range devices {
+		if d.Serial == id && d.IdentityVerified {
+			return true
 		}
 	}
-	return s.accounts.MigrateDeviceIDs(ctx, aliases)
+	return false
+}
+
+func connectableDevice(devices []adb.Device, id string) bool {
+	for _, d := range devices {
+		if d.Serial == id && d.IdentityVerified && d.State == "device" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := s.sessions.Get(auth.TokenFromRequest(r))
+		token := auth.TokenFromRequest(r)
+		sess, ok := s.sessions.Get(token)
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
+		snap := s.deviceManager.Status()
 		if sess.Role != "admin" {
-			if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-				return
-			}
-			snap := s.deviceManager.Status()
 			id, _ := strconv.ParseInt(sess.UserID, 10, 64)
-			if snap.DeviceID == "" || !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
+			if snap.DeviceID == "" || !connectableDevice(snap.Devices, snap.DeviceID) || !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "device access denied"})
 				return
 			}
@@ -458,16 +466,30 @@ func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
 				}
 			}
 		}
-		next.ServeHTTP(w, r)
+		// Do not trust a device ID from the browser. Re-check grants when the
+		// control message arrives, including after a long-lived WebRTC offer.
+		deviceID, generation := snap.DeviceID, snap.CaptureGeneration
+		ctx := device.WithUnlockAccess(r.Context(), func(c context.Context, id string) bool {
+			current, valid := s.sessions.Get(token)
+			if !valid || id == "" || id != deviceID {
+				return false
+			}
+			active := s.deviceManager.Status()
+			if active.DeviceID != id || active.CaptureGeneration != generation || active.Status != device.StateReady || !active.ScrcpyRunning {
+				return false
+			}
+			if current.Role == "admin" {
+				return true
+			}
+			user, err := strconv.ParseInt(current.UserID, 10, 64)
+			return err == nil && s.accounts.HasDevice(c, user, id)
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 func (s *Server) handleUserDevices(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
 		return
 	}
 	sess, _ := sessionFromRequest(r)
@@ -494,10 +516,15 @@ func (s *Server) authorizedDevices(ctx context.Context, userID int64, detected [
 	}
 	bySerial := make(map[string]adb.Device, len(detected))
 	for _, d := range detected {
-		bySerial[d.Serial] = d
+		if d.IdentityVerified {
+			bySerial[d.Serial] = d
+		}
 	}
 	result := make([]adb.Device, 0, len(ids))
 	for _, id := range ids {
+		if strings.Contains(id, ":") {
+			continue
+		}
 		if d, ok := bySerial[id]; ok {
 			result = append(result, d)
 		} else {
@@ -585,6 +612,14 @@ func (s *Server) handleUserDeviceQuality(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func (s *Server) unlockEnabled(ctx context.Context, snap device.Snapshot) bool {
+	if snap.DeviceID == "" || !snap.ScrcpyRunning || snap.Status != device.StateReady {
+		return false
+	}
+	policy, err := s.accounts.UnlockPolicy(ctx, snap.DeviceID)
+	return err == nil && policy.Enabled
+}
+
 func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -595,6 +630,8 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 	if sess.Role != "admin" {
 		id, _ := strconv.ParseInt(sess.UserID, 10, 64)
 		if snap.DeviceID != "" && !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
+			snap.Unlock = nil
+			snap.UnlockEnabled = false
 			snap.Serial = ""
 			snap.DeviceID = ""
 			snap.Connected = false
@@ -609,26 +646,8 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	snap.UnlockEnabled = s.unlockEnabled(r.Context(), snap)
 	writeJSON(w, http.StatusOK, snap)
-}
-
-func (s *Server) reserveVideoJoin(deviceID string) (int, func()) {
-	s.videoJoinMu.Lock()
-	if s.pendingVideoJoins == nil {
-		s.pendingVideoJoins = make(map[string]int)
-	}
-	pendingBefore := s.pendingVideoJoins[deviceID]
-	s.pendingVideoJoins[deviceID] = pendingBefore + 1
-	s.videoJoinMu.Unlock()
-	return pendingBefore, func() {
-		s.videoJoinMu.Lock()
-		if s.pendingVideoJoins[deviceID] <= 1 {
-			delete(s.pendingVideoJoins, deviceID)
-		} else {
-			s.pendingVideoJoins[deviceID]--
-		}
-		s.videoJoinMu.Unlock()
-	}
 }
 
 func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
@@ -641,6 +660,11 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid request"})
+		return
+	}
+	req.Serial = strings.TrimSpace(req.Serial)
+	if !connectableDevice(s.deviceManager.Status().Devices, req.Serial) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "设备不存在或设备身份尚未验证"})
 		return
 	}
 	sess, _ := sessionFromRequest(r)
@@ -672,18 +696,15 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 	// A running Scrcpy session is shared by all viewers. Never restart it just
 	// because another user joins; first enforce that the new viewer is allowed
 	// to see the already-running quality.
-	pendingBefore, releaseJoin := s.reserveVideoJoin(req.Serial)
-	defer releaseJoin()
+	s.projectionMu.Lock()
+	defer s.projectionMu.Unlock()
 	current := s.deviceManager.Status()
-	viewers := 0
-	if counter, ok := s.transport.(interface{ ViewerCount() int }); ok {
-		viewers = counter.ViewerCount()
-	}
-	hasOtherViewers := viewers > 0 || pendingBefore > 0
-	allowReconfigure := current.Connected && current.DeviceID == req.Serial && current.ScrcpyRunning && !hasOtherViewers
+	viewers := s.projectionViewers()
+	hasOtherViewers := viewers > 0 || s.projectionAdmissions > 0
+	allowReconfigure := false
 	if current.Connected && current.DeviceID == req.Serial && current.ScrcpyRunning {
 		// Existing viewers and in-flight joiners keep the current profile.
-		if hasOtherViewers {
+		if hasOtherViewers || !allowReconfigure {
 			if qualityProvider, ok := s.deviceManager.(interface{ ActiveQuality() string }); ok {
 				active := qualityProvider.ActiveQuality()
 				if active != "" && videoquality.Rank(active) > videoquality.Rank(maxQuality) {
@@ -700,15 +721,12 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 		qualityID, _ = videoquality.Min(qualityID, maxQuality)
 	}
 	if current.Connected && current.DeviceID != req.Serial {
-		if sess.Role != "admin" {
-			id, _ := strconv.ParseInt(sess.UserID, 10, 64)
-			if !s.accounts.HasDevice(r.Context(), id, current.DeviceID) {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "another user's device session is active"})
-				return
-			}
+		if hasOtherViewers {
+			writeJSON(w, 409, map[string]string{"error": "another device session is active"})
+			return
 		}
-		if err := s.deviceManager.Disconnect(r.Context()); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		if err := s.stopProjection(r.Context()); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
 	}
@@ -737,8 +755,9 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.projectionDeadline = time.Now().Add(projectionJoinTimeout)
 	snap := s.deviceManager.Status()
-	writeJSON(w, 200, map[string]any{"status": snap.Status, "connected": snap.Connected, "serial": snap.Serial, "deviceId": snap.DeviceID, "scrcpyRunning": snap.ScrcpyRunning, "audioAvailable": snap.AudioAvailable, "devices": snap.Devices, "activeQuality": qualityID})
+	writeJSON(w, 200, map[string]any{"unlockEnabled": s.unlockEnabled(r.Context(), snap), "status": snap.Status, "connected": snap.Connected, "serial": snap.Serial, "deviceId": snap.DeviceID, "scrcpyRunning": snap.ScrcpyRunning, "audioAvailable": snap.AudioAvailable, "devices": snap.Devices, "activeQuality": qualityID})
 }
 
 func (s *Server) handleDeviceDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -755,10 +774,12 @@ func (s *Server) handleDeviceDisconnect(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if err := s.deviceManager.Disconnect(r.Context()); err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
-		return
+	// Transport closure owns subscription removal; this endpoint must not stop other viewers.
+	s.projectionMu.Lock()
+	if s.projectionViewers() == 0 && s.projectionAdmissions == 0 {
+		s.projectionDeadline = time.Now().Add(projectionIdleGrace)
 	}
+	s.projectionMu.Unlock()
 	writeJSON(w, 200, s.deviceManager.Status())
 }
 func (s *Server) handleAdminDevices(w http.ResponseWriter, r *http.Request) {
@@ -766,11 +787,7 @@ func (s *Server) handleAdminDevices(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
-	writeJSON(w, 200, s.deviceManager.Status().Devices)
+	s.writeAdminDevices(w, r)
 }
 
 // handleAdminDeviceSecurity manages per-device PIN settings. PIN values are
@@ -784,29 +801,12 @@ func (s *Server) handleAdminUnlockStrategies(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"strategies": deviceunlock.AvailableStrategies()})
 }
 
-func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Request, deviceID string, parts []string) {
 	w.Header().Set("Cache-Control", "no-store")
-	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/admin/devices/"), "/"), "/")
-	if len(parts) < 2 || len(parts) > 3 || parts[1] != "security" {
-		http.NotFound(w, r)
-		return
-	}
-
-	deviceID := strings.TrimSpace(parts[0])
-	if deviceID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid device id"})
-		return
-	}
 
 	// PINs are bound to verified physical Android identities, not transient
 	// USB/TCP ADB endpoint names.
-	knownDevice := false
-	for _, item := range s.deviceManager.Status().Devices {
-		if item.Serial == deviceID && item.IdentityVerified {
-			knownDevice = true
-			break
-		}
-	}
+	knownDevice := verifiedDevice(s.deviceManager.Status().Devices, deviceID)
 	if !knownDevice {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "设备不存在或设备身份尚未验证"})
 		return
@@ -827,7 +827,33 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	changed := func() {
+		if notifier, ok := s.deviceManager.(interface{ UnlockChanged(string) }); ok {
+			notifier.UnlockChanged(deviceID)
+		}
+	}
 	switch {
+	case parts[2] == "resume" && r.Method == http.MethodPost:
+		snap := s.deviceManager.Status()
+		if snap.DeviceID == deviceID && snap.Unlock != nil && (snap.Unlock.Status == deviceunlock.Preparing || snap.Unlock.Status == deviceunlock.Entering || snap.Unlock.Status == deviceunlock.Verifying) {
+			writeJSON(w, 409, map[string]string{"error": "设备正在解锁，请等待结果"})
+			return
+		}
+		var req struct {
+			Confirm bool `json:"confirm"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&req) != nil || !req.Confirm {
+			writeJSON(w, 400, map[string]string{"error": "请先确认恢复一键解锁"})
+			return
+		}
+		if err := s.accounts.ResumeUnlock(r.Context(), deviceID); err != nil {
+			writeJSON(w, 409, map[string]string{"error": "请刷新设备状态并检查 PIN 配置"})
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"success": true})
 	case parts[2] == "pin" && r.Method == http.MethodPut:
 		var req struct {
 			PIN string `json:"pin"`
@@ -842,6 +868,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "pinConfigured": true})
 
 	case parts[2] == "pin" && r.Method == http.MethodDelete:
@@ -849,6 +876,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "清除设备 PIN 失败"})
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "pinConfigured": false, "autoUnlock": false})
 
 	case parts[2] == "strategy" && r.Method == http.MethodPut:
@@ -865,6 +893,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存设备解锁策略失败"})
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "strategyId": req.StrategyID})
 
 	case parts[2] == "auto-unlock" && r.Method == http.MethodPut:
@@ -881,10 +910,11 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			if errors.Is(err, sql.ErrNoRows) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请先设置设备 PIN"})
 			} else {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新自动解锁配置失败"})
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新一键解锁配置失败"})
 			}
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "autoUnlock": *req.Enabled})
 
 	default:
@@ -906,11 +936,11 @@ func (s *Server) handleAdminDeviceScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
+
+	if discovery, ok := s.deviceManager.(interface{ RequestNetworkDiscovery() }); ok {
+		discovery.RequestNetworkDiscovery()
 	}
-	writeJSON(w, http.StatusOK, s.deviceManager.Status().Devices)
+	s.writeAdminDevices(w, r)
 }
 
 func (s *Server) handleAdminEnableTCP(w http.ResponseWriter, r *http.Request) {
@@ -958,20 +988,11 @@ func (s *Server) handleAdminEnableTCP(w http.ResponseWriter, r *http.Request) {
 	}); ok {
 		targetAdder.AddReconnectTarget(connection)
 	}
-	if scanner, ok := s.deviceManager.(interface{ Scan(context.Context) error }); ok {
-		if err := scanner.Scan(r.Context()); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "TCP ADB 已启用并保存映射，但刷新设备列表失败: " + err.Error()})
-			return
-		}
-	}
+
 	writeJSON(w, http.StatusOK, connection)
 }
 
 func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
 	switch r.Method {
 	case http.MethodGet:
 		users, err := s.accounts.ListUsers(r.Context())
@@ -1076,10 +1097,6 @@ func (s *Server) handleAdminUserDevices(w http.ResponseWriter, r *http.Request) 
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.syncVerifiedDeviceIDs(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步设备身份失败"})
-		return
-	}
 	var req struct {
 		Devices []string `json:"devices"`
 	}
@@ -1089,7 +1106,9 @@ func (s *Server) handleAdminUserDevices(w http.ResponseWriter, r *http.Request) 
 	}
 	available := map[string]bool{}
 	for _, d := range s.deviceManager.Status().Devices {
-		available[d.Serial] = true
+		if d.IdentityVerified {
+			available[d.Serial] = true
+		}
 	}
 	for _, d := range req.Devices {
 		if !available[d] {
@@ -1144,6 +1163,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 
 func publicSettings(v settings.Settings) map[string]any {
 	return map[string]any{
+		"networkScanCIDR": v.NetworkScanCIDR, "networkScanPort": v.NetworkScanPort,
 		"originCheckEnabled": v.OriginCheckEnabled, "allowedOrigins": v.AllowedOrigins, "videoTransport": v.VideoTransport, "defaultVideoQuality": v.DefaultVideoQuality,
 		"registrationEnabled": v.RegistrationEnabled, "registrationEmailVerification": v.RegistrationEmailVerification,
 		"smtpHost": v.SMTPHost, "smtpTLSServerName": v.SMTPTLSServerName, "smtpPort": v.SMTPPort,

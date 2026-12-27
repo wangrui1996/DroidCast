@@ -4,6 +4,7 @@ import { loadSystemSettings, saveSystemSettings, testSMTP, type SystemSettings }
 
 const emit = defineEmits<{ close: []; saved: [] }>();
 const defaults = (): SystemSettings => ({
+  networkScanCIDR: '', networkScanPort: 5555,
   originCheckEnabled: true, allowedOrigins: [], videoTransport: 'websocket', defaultVideoQuality: '720p',
   registrationEnabled: true, registrationEmailVerification: true,
   smtpHost: '', smtpTLSServerName: '', smtpPort: 587, smtpUsername: '', smtpFrom: '',
@@ -57,12 +58,17 @@ function buildSettings(): SystemSettings {
   };
 }
 
+async function persistSettings(): Promise<SystemSettings> {
+  const latest = await loadSystemSettings();
+  return saveSystemSettings({ ...buildSettings(), networkScanCIDR: latest.networkScanCIDR, networkScanPort: latest.networkScanPort });
+}
+
 async function save(closeAfterSave = true): Promise<void> {
   loading.value = true;
   error.value = '';
   message.value = '';
   try {
-    settings.value = { ...defaults(), ...await saveSystemSettings(buildSettings()) };
+    settings.value = { ...defaults(), ...await persistSettings() };
     settings.value.smtpPassword = '';
     originsText.value = settings.value.allowedOrigins.join('\n');
     acceptCurrentAsSaved();
@@ -83,7 +89,7 @@ async function sendTest(): Promise<void> {
   message.value = '';
   try {
     // 测试前先提交当前 SMTP 配置，避免用旧配置测试；测试本身不关闭面板。
-    settings.value = { ...defaults(), ...await saveSystemSettings(buildSettings()) };
+    settings.value = { ...defaults(), ...await persistSettings() };
     settings.value.smtpPassword = '';
     originsText.value = settings.value.allowedOrigins.join('\n');
     acceptCurrentAsSaved();

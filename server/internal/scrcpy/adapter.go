@@ -2,6 +2,7 @@ package scrcpy
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -22,23 +22,28 @@ import (
 	"remote-control/server/internal/videoquality"
 )
 
-const remoteServerPath = "/data/local/tmp/scrcpy-server.jar"
-const socketName = "scrcpy"
+const minAudioSDK = 30 // Android 11
+const remoteServerPathPrefix = "/data/local/tmp/droidcast-scrcpy-"
+const socketNamePrefix = "scrcpy_"
 const maxVideoPacketSize = 64 << 20
 const deviceNameSize = 64
 const keyCodeWakeup = 224
 const videoStreamMetadataSize = 12
 
-var versionPattern = regexp.MustCompile(`(?m)^scrcpy\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)`)
+var errAudioStartup = errors.New("Scrcpy audio startup failed")
+
+var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+(?:\.[0-9]+)?$`)
 
 type Adapter struct {
 	adb        adb.Client
-	scrcpyPath string
+	version    string
 	serverPath string
 
+	lifecycleMu     sync.Mutex // serialize Start and Stop, including failed startup cleanup
 	mu              sync.RWMutex
 	serial          string
 	localForward    string
+	remotePath      string
 	cancel          context.CancelFunc
 	done            chan struct{}
 	processErr      error
@@ -46,10 +51,13 @@ type Adapter struct {
 	audioConn       net.Conn
 	controlConn     net.Conn
 	streamDone      chan struct{}
+	audioDone       chan struct{}
 	streamErr       error
 	videoWidth      uint16
 	videoHeight     uint16
 	videoPublish    func(context.Context, transport.VideoPacket) error
+	videoReset      func()
+	videoWait       func(context.Context) error
 	audioPublish    func(context.Context, transport.AudioPacket) error
 	audioEnabled    bool
 	audioCodec      string
@@ -60,99 +68,27 @@ type Adapter struct {
 	running         bool
 }
 
-func New(client adb.Client, scrcpyPath, serverPath string) *Adapter {
-	if strings.TrimSpace(scrcpyPath) == "" {
-		scrcpyPath = "scrcpy"
-	}
+func New(client adb.Client, version, serverPath string) *Adapter {
 	return &Adapter{
 		adb:        client,
-		scrcpyPath: strings.TrimSpace(scrcpyPath),
+		version:    strings.TrimSpace(version),
 		serverPath: strings.TrimSpace(serverPath),
 	}
 }
 
-// resolveRuntime discovers the client executable, obtains its version, and
-// resolves the matching server artifact. It is deliberately lazy: ADB device
-// discovery and server startup do not require Scrcpy to be installed.
-func (a *Adapter) resolveRuntime(ctx context.Context) (string, string, string, error) {
-	clientPath, err := exec.LookPath(a.scrcpyPath)
+// resolveRuntime validates the explicitly configured server artifact and version.
+func (a *Adapter) resolveRuntime() (string, string, error) {
+	if !versionPattern.MatchString(a.version) {
+		return "", "", fmt.Errorf("invalid SCRCPY_VERSION %q; expected a numeric release version", a.version)
+	}
+	if a.serverPath == "" {
+		return "", "", errors.New("SCRCPY_SERVER_PATH is required")
+	}
+	serverPath, err := validateServerPath(a.serverPath)
 	if err != nil {
-		return "", "", "", fmt.Errorf("scrcpy executable %q not found in PATH; install scrcpy or set SCRCPY_PATH: %w", a.scrcpyPath, err)
+		return "", "", fmt.Errorf("SCRCPY_SERVER_PATH %q is invalid: %w", a.serverPath, err)
 	}
-
-	versionCmd := exec.CommandContext(ctx, clientPath, "--version")
-	output, err := versionCmd.CombinedOutput()
-	if err != nil {
-		return "", "", "", fmt.Errorf("get scrcpy version using %q --version: %w: %s",
-			clientPath, err, strings.TrimSpace(string(output)))
-	}
-	match := versionPattern.FindStringSubmatch(string(output))
-	if len(match) != 2 {
-		return "", "", "", fmt.Errorf("unable to parse scrcpy version from %q output: %s",
-			clientPath, strings.TrimSpace(string(output)))
-	}
-	version := match[1]
-
-	serverPath, err := ResolveServerPath(a.serverPath, clientPath)
-	if err != nil {
-		return "", "", "", err
-	}
-	if err := validateDebianServerVersion(ctx, serverPath, version); err != nil {
-		return "", "", "", err
-	}
-	return clientPath, serverPath, version, nil
-}
-
-// ResolveServerPath uses an explicit path when supplied. Otherwise it checks
-// locations relative to the resolved Scrcpy executable, followed by common
-// Linux package locations (including Ubuntu/Debian apt installations).
-func ResolveServerPath(configured, clientPath string) (string, error) {
-	if configured = strings.TrimSpace(configured); configured != "" {
-		path, err := validateServerPath(configured)
-		if err != nil {
-			return "", fmt.Errorf("SCRCPY_SERVER_PATH %q is invalid: %w", configured, err)
-		}
-		return path, nil
-	}
-
-	candidates := make([]string, 0, 8)
-	if clientPath != "" {
-		resolvedClient, err := filepath.EvalSymlinks(clientPath)
-		if err == nil {
-			clientDir := filepath.Dir(resolvedClient)
-			candidates = append(candidates,
-				filepath.Join(clientDir, "scrcpy-server"),
-				filepath.Join(clientDir, "scrcpy-server.jar"),
-				filepath.Join(clientDir, "..", "share", "scrcpy", "scrcpy-server"),
-				filepath.Join(clientDir, "..", "share", "scrcpy", "scrcpy-server.jar"),
-			)
-		}
-	}
-
-	candidates = append(candidates,
-		"/usr/share/scrcpy/scrcpy-server",
-		"/usr/local/share/scrcpy/scrcpy-server",
-		"/usr/lib/scrcpy/scrcpy-server",
-	)
-
-	seen := make(map[string]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		candidate = filepath.Clean(candidate)
-		if _, ok := seen[candidate]; ok {
-			continue
-		}
-		seen[candidate] = struct{}{}
-
-		path, err := validateServerPath(candidate)
-		if err == nil {
-			return path, nil
-		}
-	}
-
-	return "", fmt.Errorf(
-		"scrcpy-server not found; searched locations relative to %q and standard Linux locations; set SCRCPY_SERVER_PATH explicitly",
-		clientPath,
-	)
+	return serverPath, a.version, nil
 }
 
 func validateServerPath(path string) (string, error) {
@@ -175,51 +111,6 @@ func validateServerPath(path string) (string, error) {
 	return abs, nil
 }
 
-// Debian packages install scrcpy and scrcpy-server together. When dpkg metadata
-// is available, compare the package's upstream version with the client version.
-// For non-dpkg/manual installations, the colocated release artifacts are
-// treated as a matched distribution; there is no portable JAR version query.
-func validateDebianServerVersion(ctx context.Context, serverPath, clientVersion string) error {
-	query := exec.CommandContext(ctx, "dpkg-query", "-S", serverPath)
-	ownerOutput, err := query.Output()
-	if err != nil {
-		return nil // Not a dpkg-managed file (or dpkg is unavailable).
-	}
-
-	owner := strings.TrimSpace(string(ownerOutput))
-	colon := strings.Index(owner, ": ")
-	if colon < 0 {
-		return nil
-	}
-	pkg := strings.TrimSpace(owner[:colon])
-	pkg = strings.TrimSuffix(pkg, ":")
-	if pkg == "" {
-		return nil
-	}
-
-	versionQuery := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Version}", pkg)
-	versionOutput, err := versionQuery.Output()
-	if err != nil {
-		return fmt.Errorf("read installed %s package version: %w", pkg, err)
-	}
-	packageVersion := normalizePackageVersion(strings.TrimSpace(string(versionOutput)))
-	if packageVersion != "" && packageVersion != clientVersion {
-		return fmt.Errorf("scrcpy client/server version mismatch: client=%s, server package=%s (%s)",
-			clientVersion, packageVersion, pkg)
-	}
-	return nil
-}
-
-func normalizePackageVersion(version string) string {
-	if i := strings.IndexByte(version, ':'); i >= 0 {
-		version = version[i+1:]
-	}
-	if i := strings.IndexAny(version, "-+"); i >= 0 {
-		version = version[:i]
-	}
-	return version
-}
-
 // SetVideoPublisher connects the Scrcpy video source to the selected network transport.
 func (a *Adapter) SetVideoPublisher(publish func(context.Context, transport.VideoPacket) error) {
 	a.mu.Lock()
@@ -233,6 +124,51 @@ func (a *Adapter) SetAudioPublisher(publish func(context.Context, transport.Audi
 	a.mu.Unlock()
 }
 
+// SetVideoLifecycle wires stream reset and first-decodable-GOP readiness.
+func (a *Adapter) SetVideoLifecycle(reset func(), wait func(context.Context) error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.videoReset, a.videoWait = reset, wait
+}
+
+func (a *Adapter) resetVideo() {
+	a.mu.RLock()
+	reset := a.videoReset
+	a.mu.RUnlock()
+	if reset != nil {
+		reset()
+	}
+}
+
+func (a *Adapter) waitVideo(ctx context.Context) error {
+	a.mu.RLock()
+	wait := a.videoWait
+	done := a.streamDone
+	a.mu.RUnlock()
+	if wait == nil {
+		return errors.New("video readiness handler is not configured")
+	}
+	if done == nil {
+		return errors.New("Scrcpy video stream is not running")
+	}
+	readyCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-readyCtx.Done():
+		}
+	}()
+	if err := wait(readyCtx); err != nil {
+		return fmt.Errorf("wait for Scrcpy video configuration and keyframe: %w", err)
+	}
+	if !a.Running() {
+		return errors.New("Scrcpy stream stopped during startup")
+	}
+	return nil
+}
+
 // Start starts a matching Scrcpy server, opens its video/control sockets and
 // begins forwarding H.264 access units. This implementation targets Scrcpy 2.x+.
 func (a *Adapter) Start(ctx context.Context, serial string) error {
@@ -240,85 +176,140 @@ func (a *Adapter) Start(ctx context.Context, serial string) error {
 }
 
 func (a *Adapter) StartWithQuality(ctx context.Context, serial string, profile videoquality.Profile) error {
-	if err := a.startWithQuality(ctx, serial, profile, true); err == nil {
-		return nil
-	} else {
-		log.Printf("[scrcpy] audio-enabled startup failed; retrying video-only: %v", err)
-	}
-	return a.startWithQuality(ctx, serial, profile, false)
-}
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
 
-func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile videoquality.Profile, enableAudio bool) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.running && a.isProcessAliveLocked() && a.isStreamAliveLocked() {
-		if a.serial == serial {
+		sameDevice := a.serial == serial
+		a.mu.Unlock()
+		if sameDevice {
 			return nil
 		}
 		return errors.New("scrcpy is already running for another device")
 	}
-	// A dead process or failed video stream must not poison the next Connect.
-	if a.running {
-		oldSerial, oldForward, oldCancel := a.serial, a.localForward, a.cancel
-		videoConn, audioConn, controlConn := a.videoConn, a.audioConn, a.controlConn
-		a.running = false
-		a.serial, a.localForward, a.cancel, a.done = "", "", nil, nil
-		a.videoConn, a.audioConn, a.controlConn, a.streamDone = nil, nil, nil, nil
-		if videoConn != nil {
-			_ = videoConn.Close()
-		}
-		if audioConn != nil {
-			_ = audioConn.Close()
-		}
-		if controlConn != nil {
-			_ = controlConn.Close()
-		}
-		if oldCancel != nil {
-			oldCancel()
-		}
-		if oldForward != "" {
-			_ = a.adb.RemoveForward(ctx, oldSerial, oldForward)
-		}
-	}
+	a.mu.Unlock()
+
 	if a.adb == nil {
 		return errors.New("ADB client is not configured")
 	}
-	if a.videoPublish == nil {
+	if err := a.stopSession(); err != nil {
+		log.Printf("[scrcpy] previous session cleanup: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	enableAudio := a.canCaptureAudio(ctx, serial)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := a.startWithQuality(ctx, serial, profile, enableAudio)
+	if enableAudio && errors.Is(err, errAudioStartup) && ctx.Err() == nil {
+		log.Printf("[scrcpy] audio startup failed; retrying video-only: %v", err)
+		if retryErr := a.startWithQuality(ctx, serial, profile, false); retryErr != nil {
+			return fmt.Errorf("video-only retry failed: %w (initial audio failure: %v)", retryErr, err)
+		}
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = a.waitVideo(ctx); err != nil {
+		return errors.Join(err, a.stopSession())
+	}
+	log.Printf("[scrcpy] first decodable video GOP ready: serial=%s", serial)
+	return nil
+}
+
+func (a *Adapter) canCaptureAudio(ctx context.Context, serial string) bool {
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := a.adb.Shell(checkCtx, serial, "getprop", "ro.build.version.sdk")
+	if err != nil {
+		log.Printf("[scrcpy] cannot query Android SDK for %s; starting video-only: %v", serial, err)
+		return false
+	}
+	sdk, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || sdk <= 0 {
+		log.Printf("[scrcpy] invalid Android SDK for %s: %q; starting video-only", serial, strings.TrimSpace(string(out)))
+		return false
+	}
+	if sdk < minAudioSDK {
+		log.Printf("[scrcpy] Android SDK %d on %s does not support audio capture; starting video-only", sdk, serial)
+		return false
+	}
+	return true
+}
+
+func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile videoquality.Profile, enableAudio bool) error {
+	a.mu.RLock()
+	hasPublisher := a.videoPublish != nil
+	a.mu.RUnlock()
+	if !hasPublisher {
 		return errors.New("video publisher is not configured")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	_, serverPath, version, err := a.resolveRuntime(ctx)
+	serverPath, version, err := a.resolveRuntime()
 	if err != nil {
 		return err
 	}
 	if !supportsModernProtocol(version) {
 		return fmt.Errorf("Scrcpy %s is not supported by this transport adapter; use Scrcpy 2.0 or newer with its matching server", version)
 	}
-	if err := a.adb.Push(ctx, serial, serverPath, remoteServerPath); err != nil {
+	// A different JAR and localabstract socket for each launch prevents the
+	// previous server's asynchronous self-cleanup from deleting the next JAR
+	// or a stale server from accepting the next session's connections.
+	var randomID [4]byte
+	if _, err := rand.Read(randomID[:]); err != nil {
+		return fmt.Errorf("generate Scrcpy session ID: %w", err)
+	}
+	scid := fmt.Sprintf("%08x", binary.BigEndian.Uint32(randomID[:])&0x7fffffff)
+	remotePath := remoteServerPathPrefix + scid + ".jar"
+	var localForward string
+	var cancel context.CancelFunc
+	var processDone chan struct{}
+	var videoConn, audioConn, controlConn net.Conn
+	started := false
+	defer func() {
+		if !started {
+			if cleanupErr := a.cleanupSession(serial, localForward, remotePath, cancel, processDone, videoConn, audioConn, controlConn); cleanupErr != nil {
+				log.Printf("[scrcpy] failed startup cleanup: %v", cleanupErr)
+			}
+		}
+	}()
+
+	if err := a.adb.Push(ctx, serial, serverPath, remotePath); err != nil {
 		return fmt.Errorf("push scrcpy-server (%s): %w", serverPath, err)
 	}
-	localPort, err := a.adb.Forward(ctx, serial, "localabstract:"+socketName)
+	localPort, err := a.adb.Forward(ctx, serial, "localabstract:"+socketNamePrefix+scid)
 	if err != nil {
 		return fmt.Errorf("create scrcpy ADB forward: %w", err)
 	}
-	localForward := "tcp:" + strings.TrimSpace(localPort)
+	localForward = "tcp:" + strings.TrimSpace(localPort)
 	port, err := strconv.Atoi(strings.TrimSpace(localPort))
 	if err != nil || port < 1 || port > 65535 {
-		_ = a.adb.RemoveForward(context.Background(), serial, localForward)
+		localForward = ""
 		return fmt.Errorf("ADB returned invalid forward port %q", localPort)
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
-	processDone := make(chan struct{})
+	runCtx, runCancel := context.WithCancel(context.Background())
+	cancel = runCancel
+	processDone = make(chan struct{})
 	processErr := make(chan error, 1)
 	args := []string{
-		"CLASSPATH=" + remoteServerPath,
+		"CLASSPATH=" + remotePath,
 		"app_process", "/", "com.genymobile.scrcpy.Server", version,
+		"scid=" + scid,
 		"log_level=info", "audio=" + strconv.FormatBool(enableAudio), "video=true", "control=true",
-		"tunnel_forward=true", "send_dummy_byte=true",
+		"tunnel_forward=true", "send_dummy_byte=true", "stay_awake=false",
+		"video_codec_options=i-frame-interval=2",
 	}
 	if enableAudio {
-		args = append(args, "require_audio=true", "audio_codec=opus")
+		// Audio is optional: a capture failure must not terminate mirroring.
+		args = append(args, "audio_codec=opus")
 	}
 	if profile.BitRate != "" {
 		args = append(args, "video_bit_rate="+profile.BitRate)
@@ -338,29 +329,14 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer dialCancel()
 	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
-	videoConn, marker, err := dialScrcpyVideoSocket(dialCtx, &dialer, port, processDone, processErr)
+	var marker byte
+	videoConn, marker, err = dialScrcpyVideoSocket(dialCtx, &dialer, port, processDone, processErr)
 	if err != nil {
-		cancel()
-		_ = a.adb.RemoveForward(context.Background(), serial, localForward)
 		return fmt.Errorf("connect Scrcpy video socket: %w", err)
 	}
-	var audioConn, controlConn net.Conn
-	cleanup := func() {
-		_ = videoConn.Close()
-		if audioConn != nil {
-			_ = audioConn.Close()
-		}
-		if controlConn != nil {
-			_ = controlConn.Close()
-		}
-		cancel()
-		_ = a.adb.RemoveForward(context.Background(), serial, localForward)
-	}
-	// In forward mode, the server accepts every enabled socket before it
-	// sends device metadata. Since video is the first socket, connect control
-	// before reading metadata to avoid a client/server handshake deadlock.
+	// In forward mode the server accepts all enabled sockets (video, optional
+	// audio, then control) before sending device metadata.
 	if marker != 0 {
-		cleanup()
 		return fmt.Errorf("unexpected Scrcpy dummy byte 0x%02x", marker)
 	}
 	if deadline, ok := dialCtx.Deadline(); ok {
@@ -369,8 +345,7 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 	if enableAudio {
 		audioConn, err = dialScrcpySocket(dialCtx, &dialer, port, processDone, processErr)
 		if err != nil {
-			cleanup()
-			return fmt.Errorf("connect Scrcpy audio socket: %w", err)
+			return fmt.Errorf("%w: connect audio socket: %w", errAudioStartup, err)
 		}
 		if deadline, ok := dialCtx.Deadline(); ok {
 			_ = audioConn.SetReadDeadline(deadline)
@@ -378,7 +353,6 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 	}
 	controlConn, err = dialScrcpySocket(dialCtx, &dialer, port, processDone, processErr)
 	if err != nil {
-		cleanup()
 		return fmt.Errorf("connect Scrcpy control socket: %w", err)
 	}
 
@@ -386,45 +360,55 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 	// after DesktopConnection has accepted all enabled sockets.
 	var deviceName [deviceNameSize]byte
 	if _, err := io.ReadFull(videoConn, deviceName[:]); err != nil {
-		cleanup()
 		return fmt.Errorf("read Scrcpy device metadata: %w", err)
 	}
 	var streamMeta [videoStreamMetadataSize]byte
 	if _, err := io.ReadFull(videoConn, streamMeta[:]); err != nil {
-		cleanup()
 		return fmt.Errorf("read Scrcpy video metadata: %w", err)
 	}
 	if string(streamMeta[:4]) != "h264" {
-		cleanup()
 		return fmt.Errorf("unsupported Scrcpy video codec %q (expected h264)", string(streamMeta[:4]))
 	}
 	width := binary.BigEndian.Uint32(streamMeta[4:8])
 	height := binary.BigEndian.Uint32(streamMeta[8:12])
 	if width == 0 || height == 0 || width > 65535 || height > 65535 {
-		cleanup()
 		return fmt.Errorf("invalid Scrcpy video dimensions %dx%d", width, height)
 	}
 	var audioCodec string
 	var audioRate, audioChannels uint32
 	if enableAudio {
-		var audioMeta [4]byte
-		if _, err := io.ReadFull(audioConn, audioMeta[:]); err != nil {
-			cleanup()
-			return fmt.Errorf("read Scrcpy audio codec metadata: %w", err)
+		audioCodec, err = readAudioCodec(audioConn)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errAudioStartup, err)
 		}
-		audioCodec = string(audioMeta[:])
-		if audioCodec != "opus" {
-			cleanup()
-			return fmt.Errorf("unsupported Scrcpy audio codec %q (expected opus)", audioCodec)
+		if audioCodec == "" {
+			// 0x00000000 is the protocol's explicit non-fatal stream-disabled
+			// marker, not a codec name. Keep the video/control sockets open.
+			log.Printf("[scrcpy] device %s disabled audio capture; continuing video-only", serial)
+			_ = audioConn.Close()
+			audioConn = nil
+			enableAudio = false
+		} else {
+			audioRate, audioChannels = 48000, 2
+			_ = audioConn.SetReadDeadline(time.Time{})
 		}
-		// Scrcpy encodes audio as Opus. Opus decoding uses a 48 kHz clock;
-		// Android playback capture is exposed as stereo by this server mode.
-		audioRate, audioChannels = 48000, 2
-		_ = audioConn.SetReadDeadline(time.Time{})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-processDone:
+		if runErr := <-processErr; runErr != nil {
+			return fmt.Errorf("Scrcpy server exited during startup: %w", runErr)
+		}
+		return errors.New("Scrcpy server exited during startup")
+	default:
 	}
 
+	a.mu.Lock()
 	a.serial = serial
 	a.localForward = localForward
+	a.remotePath = remotePath
 	a.cancel = cancel
 	a.done = processDone
 	a.processErr = nil
@@ -435,19 +419,27 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 	a.audioCodec, a.audioSampleRate, a.audioChannels = audioCodec, audioRate, audioChannels
 	a.audioStreamErr = nil
 	a.streamDone = make(chan struct{})
+	if enableAudio {
+		a.audioDone = make(chan struct{})
+	}
 	a.streamErr = nil
 	a.videoWidth = uint16(width)
 	a.videoHeight = uint16(height)
 	_ = videoConn.SetReadDeadline(time.Time{})
 	a.running = true
-	go a.readVideo(runCtx, videoConn, a.streamDone)
+	streamDone := a.streamDone
+	audioDone := a.audioDone
+	started = true
+	a.mu.Unlock()
+
+	go a.readVideo(runCtx, videoConn, streamDone)
 	if enableAudio {
-		go a.readAudio(runCtx, audioConn)
+		go func() { defer close(audioDone); a.readAudio(runCtx, audioConn) }()
 	}
 	go func() {
 		<-processDone
 		a.mu.Lock()
-		if a.serial == serial {
+		if a.done == processDone {
 			select {
 			case err := <-processErr:
 				a.processErr = err
@@ -460,6 +452,24 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 		a.mu.Unlock()
 	}()
 	return nil
+}
+
+// readAudioCodec interprets the 4-byte Scrcpy audio stream header.
+func readAudioCodec(r io.Reader) (string, error) {
+	var meta [4]byte
+	if _, err := io.ReadFull(r, meta[:]); err != nil {
+		return "", fmt.Errorf("read audio codec metadata: %w", err)
+	}
+	switch binary.BigEndian.Uint32(meta[:]) {
+	case 0:
+		return "", nil
+	case 1:
+		return "", errors.New("device reported an audio stream configuration error")
+	}
+	if string(meta[:]) != "opus" {
+		return "", fmt.Errorf("unsupported audio codec %q (expected opus)", string(meta[:]))
+	}
+	return "opus", nil
 }
 
 func supportsModernProtocol(version string) bool {
@@ -534,20 +544,20 @@ func (a *Adapter) readVideo(ctx context.Context, conn net.Conn, done chan struct
 		var header [12]byte
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			if ctx.Err() == nil {
-				a.setStreamError(fmt.Errorf("read Scrcpy video frame header: %w", err))
+				a.setStreamError(conn, fmt.Errorf("read Scrcpy video frame header: %w", err))
 			}
 			return
 		}
 		ptsFlags := binary.BigEndian.Uint64(header[:8])
 		packetSize := binary.BigEndian.Uint32(header[8:12])
 		if packetSize == 0 || packetSize > maxVideoPacketSize {
-			a.setStreamError(fmt.Errorf("invalid Scrcpy video packet size %d", packetSize))
+			a.setStreamError(conn, fmt.Errorf("invalid Scrcpy video packet size %d", packetSize))
 			return
 		}
 		data := make([]byte, packetSize)
 		if _, err := io.ReadFull(conn, data); err != nil {
 			if ctx.Err() == nil {
-				a.setStreamError(fmt.Errorf("read Scrcpy video payload: %w", err))
+				a.setStreamError(conn, fmt.Errorf("read Scrcpy video payload: %w", err))
 			}
 			return
 		}
@@ -555,12 +565,16 @@ func (a *Adapter) readVideo(ctx context.Context, conn net.Conn, done chan struct
 		isConfig := ptsFlags&(uint64(1)<<63) != 0
 		keyFrame := ptsFlags&(uint64(1)<<62) != 0
 		ptsMicros := ptsFlags & ((uint64(1) << 62) - 1)
-		_ = isConfig // Config NAL units are forwarded; the browser caches SPS/PPS.
+		// Configuration packets are not video pictures; the shared GOP cache handles them separately.
 		a.mu.RLock()
 		publish := a.videoPublish
+		current := a.videoConn == conn
 		a.mu.RUnlock()
+		if !current || ctx.Err() != nil {
+			return
+		}
 		if publish != nil {
-			if err := publish(ctx, transport.VideoPacket{Data: data, PTS: time.Duration(ptsMicros) * time.Microsecond, KeyFrame: keyFrame, Codec: "h264"}); err != nil && ctx.Err() == nil {
+			if err := publish(ctx, transport.VideoPacket{Data: data, PTS: time.Duration(ptsMicros) * time.Microsecond, KeyFrame: keyFrame, Config: isConfig, Codec: "h264"}); err != nil && ctx.Err() == nil {
 				log.Printf("[scrcpy] publish video packet: %v", err)
 			}
 		}
@@ -572,7 +586,7 @@ func (a *Adapter) readAudio(ctx context.Context, conn net.Conn) {
 		var header [12]byte
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
 			if ctx.Err() == nil {
-				a.setAudioStreamError(fmt.Errorf("read Scrcpy audio frame header: %w", err))
+				a.setAudioStreamError(conn, fmt.Errorf("read Scrcpy audio frame header: %w", err))
 			}
 			return
 		}
@@ -580,13 +594,13 @@ func (a *Adapter) readAudio(ctx context.Context, conn net.Conn) {
 		isConfig := ptsFlags&(uint64(1)<<63) != 0
 		size := binary.BigEndian.Uint32(header[8:12])
 		if size == 0 || size > 1<<20 {
-			a.setAudioStreamError(fmt.Errorf("invalid Scrcpy audio packet size %d", size))
+			a.setAudioStreamError(conn, fmt.Errorf("invalid Scrcpy audio packet size %d", size))
 			return
 		}
 		data := make([]byte, size)
 		if _, err := io.ReadFull(conn, data); err != nil {
 			if ctx.Err() == nil {
-				a.setAudioStreamError(fmt.Errorf("read Scrcpy audio payload: %w", err))
+				a.setAudioStreamError(conn, fmt.Errorf("read Scrcpy audio payload: %w", err))
 			}
 			return
 		}
@@ -596,7 +610,11 @@ func (a *Adapter) readAudio(ctx context.Context, conn net.Conn) {
 		pts := ptsFlags & ((uint64(1) << 62) - 1)
 		a.mu.RLock()
 		publish, codec, rate, channels := a.audioPublish, a.audioCodec, a.audioSampleRate, a.audioChannels
+		current := a.audioConn == conn
 		a.mu.RUnlock()
+		if !current || ctx.Err() != nil {
+			return
+		}
 		if publish != nil {
 			if err := publish(ctx, transport.AudioPacket{Data: data, PTS: time.Duration(pts) * time.Microsecond, Codec: codec, SampleRate: rate, Channels: channels}); err != nil && ctx.Err() == nil {
 				log.Printf("[scrcpy] publish audio packet: %v", err)
@@ -605,34 +623,32 @@ func (a *Adapter) readAudio(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func (a *Adapter) setAudioStreamError(err error) {
+func (a *Adapter) setAudioStreamError(conn net.Conn, err error) {
 	a.mu.Lock()
-	a.audioStreamErr = err
-	conn := a.audioConn
-	a.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
+	if a.audioConn != conn {
+		a.mu.Unlock()
+		return
 	}
+	a.audioStreamErr = err
+	a.audioEnabled = false
+	a.audioConn = nil
+	a.mu.Unlock()
+	_ = conn.Close()
 	log.Printf("[scrcpy] audio stream stopped: %v", err)
 }
 
-func (a *Adapter) setStreamError(err error) {
+func (a *Adapter) setStreamError(conn net.Conn, err error) {
 	a.mu.Lock()
+	if a.videoConn != conn {
+		a.mu.Unlock()
+		return
+	}
 	a.streamErr = err
-	cancel := a.cancel
-	controlConn := a.controlConn
-	audioConn := a.audioConn
+	controlConn, audioConn := a.controlConn, a.audioConn
 	a.mu.Unlock()
 	log.Printf("[scrcpy] video stream stopped: %v", err)
-	if audioConn != nil {
-		_ = audioConn.Close()
-	}
-	if controlConn != nil {
-		_ = controlConn.Close()
-	}
-	if cancel != nil {
-		cancel()
-	}
+	// Close the sockets first so the server can terminate normally.
+	closeConnections(conn, audioConn, controlConn)
 }
 
 // SendControl serializes a browser event using Scrcpy's binary control protocol.
@@ -666,15 +682,6 @@ func (a *Adapter) SendControl(ctx context.Context, event transport.ControlEvent)
 		}
 	}
 	return nil
-}
-
-// WakeDevice sends Android KEYCODE_WAKEUP through the existing Scrcpy
-// control socket. Unlike KEYCODE_POWER, this is not a toggle operation.
-func (a *Adapter) WakeDevice(ctx context.Context) error {
-	return a.SendControl(ctx, transport.ControlEvent{
-		Type:   "system",
-		Action: "wakeup",
-	})
 }
 
 func encodeControl(event transport.ControlEvent, width, height uint16) ([][]byte, error) {
@@ -783,37 +790,91 @@ func (a *Adapter) LastError() error {
 }
 
 func (a *Adapter) Stop() error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	return a.stopSession()
+}
+
+func (a *Adapter) stopSession() error {
 	a.mu.Lock()
 	if !a.running && a.cancel == nil {
 		a.mu.Unlock()
+		a.resetVideo()
 		return nil
 	}
-	serial, forward, cancel := a.serial, a.localForward, a.cancel
+	serial, forward, remotePath, cancel, done := a.serial, a.localForward, a.remotePath, a.cancel, a.done
 	videoConn, audioConn, controlConn := a.videoConn, a.audioConn, a.controlConn
+	streamDone := a.streamDone
+	audioDone := a.audioDone
+	a.audioDone = nil
 	a.running = false
-	a.serial, a.localForward, a.cancel, a.done = "", "", nil, nil
-	a.videoConn, a.audioConn, a.controlConn = nil, nil, nil
+	a.serial, a.localForward, a.remotePath, a.cancel, a.done = "", "", "", nil, nil
+	a.videoConn, a.audioConn, a.controlConn, a.streamDone = nil, nil, nil, nil
+	a.audioEnabled = false
+	a.audioCodec, a.audioSampleRate, a.audioChannels = "", 0, 0
 	a.mu.Unlock()
-	if videoConn != nil {
-		_ = videoConn.Close()
+	err := a.cleanupSession(serial, forward, remotePath, cancel, done, videoConn, audioConn, controlConn)
+	if streamDone != nil {
+		<-streamDone
 	}
-	if audioConn != nil {
-		_ = audioConn.Close()
+	// Reset closes the old clients before waiting on any audio writer. No
+	// new session starts until both readers have returned.
+	a.resetVideo()
+	if audioDone != nil {
+		<-audioDone
 	}
-	if controlConn != nil {
-		_ = controlConn.Close()
-	}
-	if cancel != nil {
-		cancel()
-	}
-	ctx, done := context.WithTimeout(context.Background(), 3*time.Second)
-	defer done()
-	if forward != "" {
-		if err := a.adb.RemoveForward(ctx, serial, forward); err != nil {
-			return fmt.Errorf("remove scrcpy ADB forward: %w", err)
+	return err
+}
+
+func closeConnections(conns ...net.Conn) {
+	for _, conn := range conns {
+		if conn != nil {
+			_ = conn.Close()
 		}
 	}
-	return nil
+}
+
+func waitProcess(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// cleanupSession is used by both a failed startup and a normal Stop.
+// Let the server handle its Android-side cleanup before cancelling adb shell.
+// The per-launch path/socket isolate a later startup even if the device is
+// disconnected or the previous Android process cannot be observed exiting.
+func (a *Adapter) cleanupSession(serial, forward, remotePath string, cancel context.CancelFunc, done <-chan struct{}, conns ...net.Conn) error {
+	closeConnections(conns...)
+	if cancel != nil {
+		waitProcess(done, time.Second)
+		cancel()
+		if !waitProcess(done, time.Second) {
+			log.Printf("[scrcpy] timed out waiting for adb shell to exit: %s", serial)
+		}
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	var cleanupErr error
+	if forward != "" {
+		if err := a.adb.RemoveForward(ctx, serial, forward); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove Scrcpy ADB forward: %w", err))
+		}
+	}
+	if remotePath != "" {
+		if _, err := a.adb.Shell(ctx, serial, "rm", "-f", remotePath); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove Scrcpy server file: %w", err))
+		}
+	}
+	return cleanupErr
 }
 
 func (a *Adapter) AudioAvailable() bool {

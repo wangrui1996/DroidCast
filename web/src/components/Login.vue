@@ -26,6 +26,9 @@ async function loadOptions() {
 }
 async function submitLogin(): Promise<void> {
   if (loading.value) return;
+  // Dismiss the login keyboard before the request can transition the page.
+  // Waiting until device selection is too late: the input may be unmounted.
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   loading.value = true; error.value = ''; message.value = '';
   try {
     const session = await login(account.value.trim(), password.value);
@@ -68,7 +71,7 @@ onMounted(()=>void loadOptions());
   <main class="login-page">
     <form v-if="mode==='login'" class="login-card" @submit.prevent="submitLogin">
       <div class="login-brand">DroidCast</div><h1>登录</h1><p class="login-description">使用管理员账号、邮箱或用户名登录。</p>
-      <label>邮箱 / 用户名<input v-model="account" autocomplete="username" placeholder="请输入邮箱或用户名" required autofocus /></label>
+      <label>邮箱 / 用户名<input v-model="account" autocomplete="username" placeholder="请输入邮箱或用户名" required /></label>
       <label>密码<input v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" required /></label>
       <p v-if="error" class="login-error" role="alert">{{ error }}</p><p v-if="message" class="login-message">{{ message }}</p>
       <button type="submit" :disabled="loading || !account || !password">{{ loading ? '正在登录…' : '登录' }}</button>
@@ -98,5 +101,5 @@ onMounted(()=>void loadOptions());
   </main>
 </template>
 <style scoped>
-.login-page{min-height:100dvh;display:grid;place-items:center;padding:24px;background:#090909;color:#f5f5f5;font-family:system-ui,sans-serif}.login-card{width:min(100%,380px);display:grid;gap:16px;padding:30px;border:1px solid #303030;border-radius:18px;background:#171717;box-shadow:0 20px 70px #0008}.login-brand{font-size:13px;letter-spacing:.08em;color:#9ca3af}h1{margin:0;font-size:24px}.login-description{margin:-8px 0 2px;color:#9ca3af;font-size:13px}label{display:grid;gap:8px;font-size:13px;color:#d1d5db}input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #454545;border-radius:9px;background:#101010;color:#fff;font:inherit}button{padding:12px;border:0;border-radius:9px;background:#2563eb;color:#fff;font:inherit;font-weight:600;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}.login-error{margin:0;color:#f87171;font-size:13px}.login-message{margin:0;color:#4ade80;font-size:13px}.link-button{background:transparent;color:#93c5fd;padding:4px}
+.login-page{min-height:100dvh;display:grid;place-items:center;padding:24px;background:#090909;color:#f5f5f5;font-family:system-ui,sans-serif}.login-card{width:min(100%,380px);display:grid;gap:16px;padding:30px;border:1px solid #303030;border-radius:18px;background:#171717;box-shadow:0 20px 70px #0008}.login-brand{font-size:13px;letter-spacing:.08em;color:#9ca3af}h1{margin:0;font-size:24px}.login-description{margin:-8px 0 2px;color:#9ca3af;font-size:13px}label{display:grid;gap:8px;font-size:13px;color:#d1d5db}input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #454545;border-radius:9px;background:#101010;color:#fff;font:inherit;font-size:16px}button{padding:12px;border:0;border-radius:9px;background:#2563eb;color:#fff;font:inherit;font-weight:600;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}.login-error{margin:0;color:#f87171;font-size:13px}.login-message{margin:0;color:#4ade80;font-size:13px}.link-button{background:transparent;color:#93c5fd;padding:4px}
 </style>
