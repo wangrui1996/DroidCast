@@ -298,3 +298,16 @@ func (s *Server) DropSubscribers() {
 		_ = pc.Close()
 	}
 }
+
+// ConnectedViewers excludes incomplete or disconnected WebRTC handshakes.
+func (s *Server) ConnectedViewers() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for pc := range s.peers {
+		if pc.ConnectionState() == pion.PeerConnectionStateConnected {
+			n++
+		}
+	}
+	return n
+}

@@ -86,6 +86,10 @@ export interface DeviceSecurityStatus {
   deviceId: string;
   pinConfigured: boolean;
   autoUnlock: boolean;
+  mode?: UnlockMode;
+  block?: string;
+  attemptedAt?: string;
+  lastResult?: string;
   strategyId: string;
   updatedAt?: string;
 }
@@ -143,4 +147,16 @@ export function getUserDeviceMaxQuality(userId: number, deviceId: string): Promi
 }
 export function setUserDeviceMaxQuality(userId: number, deviceId: string, maxQuality: string): Promise<{success:boolean;maxQuality:string}> {
   return request(`admin/users/${userId}/devices/${encodeURIComponent(deviceId)}/quality`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({maxQuality}) });
+}
+
+export type UnlockMode = 'connect' | 'continuous';
+
+export async function updateUnlockPolicy(id: string, mode: UnlockMode | 'resume'): Promise<DeviceSecurityStatus> {
+  const resume = mode === 'resume';
+  await request(`admin/devices/${encodeURIComponent(id)}/security/${resume ? 'resume' : 'mode'}`, {
+    method: resume ? 'POST' : 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(resume ? { confirm: true } : { mode }),
+  });
+  return getDeviceSecurity(id);
 }

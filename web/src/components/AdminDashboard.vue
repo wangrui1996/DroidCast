@@ -21,6 +21,8 @@ import {
   getUserDeviceMaxQuality,
   VIDEO_QUALITY_OPTIONS,
   getDeviceSecurity,
+  updateUnlockPolicy,
+  type UnlockMode,
   setDevicePIN,
   clearDevicePIN,
   setDeviceAutoUnlock,
@@ -273,11 +275,36 @@ async function toggleUserActive(user: AdminUser): Promise<void> {
 }
 
 
-function openDeviceSecurity(device: AndroidDevice): void {
+async function changeUnlockPolicy(id: string, mode: UnlockMode | 'resume'): Promise<void> {
+  if (securityLoading.value[id]) return;
+  if (mode === 'resume' && !window.confirm('请先检查手机和 PIN，确认没有残留输入或系统锁定。恢复后，当前投屏可能立即触发解锁。')) return;
+  securityLoading.value[id] = true;
+  error.value = message.value = '';
+  try {
+    deviceSecurity.value[id] = await updateUnlockPolicy(id, mode);
+    message.value = mode === 'resume' ? '已解除暂停' : '触发模式已更新';
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '更新失败';
+  } finally {
+    securityLoading.value[id] = false;
+  }
+}
+
+const dialogSecurity = computed(() => deviceSecurity.value[securityDialogDevice.value?.serial || '']);
+
+async function openDeviceSecurity(device: AndroidDevice): Promise<void> {
   error.value = '';
   message.value = '';
   securityDialogDevice.value = device;
   devicePINInputs.value[device.serial] = '';
+  securityLoading.value[device.serial] = true;
+  try {
+    deviceSecurity.value[device.serial] = await getDeviceSecurity(device.serial);
+  } catch {
+    error.value = '读取最新解锁状态失败，请重新打开设置';
+  } finally {
+    securityLoading.value[device.serial] = false;
+  }
 }
 
 function closeDeviceSecurity(): void {
@@ -299,15 +326,10 @@ async function saveDevicePIN(device: AndroidDevice): Promise<void> {
   error.value = '';
   message.value = '';
   try {
-    const result = await setDevicePIN(deviceID, pin);
-    deviceSecurity.value[deviceID] = {
-      deviceId: deviceID,
-      strategyId: deviceSecurity.value[deviceID]?.strategyId || 'auto',
-      autoUnlock: deviceSecurity.value[deviceID]?.autoUnlock || false,
-      pinConfigured: result.pinConfigured,
-    };
+    await setDevicePIN(deviceID, pin);
+    deviceSecurity.value[deviceID] = await getDeviceSecurity(deviceID);
     devicePINInputs.value[deviceID] = '';
-    message.value = `已保存 ${device.model || device.product || '设备'} 的 PIN`;
+    message.value = `已保存 ${device.model || device.product || '设备'} 的 PIN，请重新启用自动解锁`;
     // Keep the dialog open so automatic unlock can be enabled immediately.
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '保存设备 PIN 失败';
@@ -567,9 +589,27 @@ onUnmounted(() => {
             >
             <span>
               <strong>启用自动解锁</strong>
-              <small>设备锁屏后，服务端按所选策略执行唤醒、PIN 输入和解锁验证。</small>
+              <small>所有获授权的用户共用此设置。更新 PIN 后需重新启用。</small>
             </span>
           </label>
+          <label class="unlock-policy">
+            触发模式
+            <select :disabled="!dialogSecurity?.pinConfigured || securityLoading[securityDialogDevice.serial]"
+              :value="dialogSecurity?.mode || 'connect'"
+              @change="changeUnlockPolicy(securityDialogDevice.serial, ($event.target as HTMLSelectElement).value as UnlockMode)">
+              <option value="connect">仅连接时解锁</option>
+              <option value="continuous">投屏期间持续自动解锁</option>
+            </select>
+          </label>
+          <p v-if="dialogSecurity?.attemptedAt" class="security-note">
+            最近输入 · {{ new Date(dialogSecurity.attemptedAt).toLocaleString() }} ·
+            {{ dialogSecurity.lastResult === 'unlocked' ? '已解锁' : '结果未确认' }}
+          </p>
+          <div v-if="dialogSecurity?.block" class="unlock-policy" role="alert">
+            <span>{{ dialogSecurity.block === 'boot_changed' ? '手机已重启' : '上次输入结果未确认' }}，自动解锁已暂停</span>
+            <button type="button" class="secondary" :disabled="!dialogSecurity.pinConfigured || securityLoading[securityDialogDevice.serial]"
+              @click="changeUnlockPolicy(securityDialogDevice.serial, 'resume')">确认恢复</button>
+          </div>
           <p v-if="error" role="alert" style="color: #f87171">{{ error }}</p>
           <p v-if="message" role="status">{{ message }}</p>
           <p class="security-note">PIN 仅由管理员设置，查询接口不会返回 PIN 明文。请勿在共享或不可信环境中保存设备锁屏 PIN。</p>
@@ -901,4 +941,11 @@ button:disabled{opacity:.45;cursor:not-allowed}
 }
 .security-enabled { background: #123b2b; color: #6ee7a8; }
 .security-disabled { background: #303949; color: #aab4c3; }
+</style>
+
+
+<style scoped>
+.unlock-policy { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin:12px 0; font-size:14px; }
+.unlock-policy select { max-width:100%; padding:7px; border-radius:7px; }
+.security-dialog { max-height:85dvh; overflow-y:auto; }
 </style>

@@ -23,6 +23,7 @@ type Scrcpy interface {
 }
 
 type Manager struct {
+	hideInput       func(bool)
 	discovery       discoveryState
 	adb             adb.Client
 	scrcpy          Scrcpy
@@ -31,13 +32,9 @@ type Manager struct {
 	mode            string
 	monitorInterval time.Duration
 
-	// Display monitoring is scoped to the selected Scrcpy session. A single
-	// wake attempt is made for each confirmed OFF period; observing ON rearms it.
-	displayMu       sync.Mutex
-	displaySerial   string
-	displayOffCount int
-	displayWakeSent bool
-
+	displayMu sync.Mutex
+	display   displaySession
+	viewers   func() int
 	// Serialize the full connect lifecycle so concurrent browser requests
 	// cannot start multiple Scrcpy servers for the same device.
 	connectMu        sync.Mutex
@@ -79,7 +76,7 @@ func NewManager(client adb.Client, scrcpy Scrcpy, preferredSerial, mode string, 
 
 // SetAutoUnlockProvider wires the trusted account store into device automation.
 // PIN values remain backend-only and are never exposed through device APIs.
-func (m *Manager) SetAutoUnlockProvider(provider deviceunlock.PINProvider) {
+func (m *Manager) SetAutoUnlockProvider(provider deviceunlock.Store) {
 	if provider == nil {
 		m.unlocker = nil
 		return
@@ -131,6 +128,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	go m.monitor(monitorCtx)
+	go m.monitorDisplay(monitorCtx)
 	if m.discovery.config != nil && m.mode != "usb" {
 		go m.runDiscovery(monitorCtx)
 	}
@@ -149,8 +147,6 @@ func (m *Manager) adbPath() string {
 func (m *Manager) monitor(ctx context.Context) {
 	deviceTicker := time.NewTicker(m.monitorInterval)
 	defer deviceTicker.Stop()
-	displayTicker := time.NewTicker(displayCheckInterval)
-	defer displayTicker.Stop()
 
 	for {
 		select {
@@ -160,27 +156,6 @@ func (m *Manager) monitor(ctx context.Context) {
 		case <-deviceTicker.C:
 			if err := m.refresh(ctx, false, true); err != nil && ctx.Err() == nil {
 				log.Printf("[device] ADB device scan failed: %v", err)
-			}
-		case <-displayTicker.C:
-			m.mu.RLock()
-			serial := m.selected
-			ready := m.status == StateReady
-			m.mu.RUnlock()
-			if serial != "" && ready && m.scrcpy != nil && m.scrcpy.Running() {
-				m.connectMu.Lock()
-				m.mu.RLock()
-				id, stillSelected := m.selectedDeviceID, m.selected == serial
-				m.mu.RUnlock()
-				if !stillSelected {
-					m.connectMu.Unlock()
-					continue
-				}
-				if m.verifySelector(ctx, serial, id) {
-					m.checkDisplayAndWake(ctx, serial)
-				} else {
-					m.clearCapture(StateDisconnected, "ADB device identity verification failed")
-				}
-				m.connectMu.Unlock()
 			}
 		}
 	}
@@ -274,6 +249,7 @@ func (m *Manager) Status() Snapshot {
 	}
 	result := Snapshot{
 		CaptureGeneration: m.captureGeneration,
+		Unlock:            m.unlockStatus(m.selectedDeviceID),
 		Status:            m.status,
 		Connected:         m.selected != "",
 		Serial:            m.selectedSerial,
@@ -336,6 +312,7 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 		// Reconfiguration is allowed only when the API has established that
 		// this browser is the sole viewer of the current transport session.
 		m.mu.Unlock()
+		m.cancelDisplay()
 		if err := m.scrcpy.Stop(); err != nil {
 			return fmt.Errorf("stop previous Scrcpy stream before quality change: %w", err)
 		}
@@ -397,7 +374,7 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 		m.mu.Unlock()
 		return nil
 	}
-	m.prepareDisplay(ctx, actualSerial, deviceID)
+	m.prepareDisplay(ctx, actualSerial)
 	log.Printf("[device] starting scrcpy-server: device_id=%s adb_serial=%s", deviceID, actualSerial)
 	err = m.startCapture(ctx, actualSerial, profile)
 	if err != nil {
@@ -421,7 +398,7 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 	m.activeQuality = profile.ID
 	m.captureGeneration++
 	m.mu.Unlock()
-	m.resetDisplayWakeState(actualSerial)
+	m.startDisplay(actualSerial, deviceID, false)
 
 	log.Printf("[device] device is ready: device_id=%s serial=%s", deviceID, actualSerial)
 	return nil
@@ -463,6 +440,7 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	m.mu.Lock()
 	serial, deviceID := m.selected, m.selectedDeviceID
 	m.mu.Unlock()
+	m.stopDisplay()
 	var stopErr error
 	if m.scrcpy != nil {
 		stopErr = m.scrcpy.Stop()
@@ -488,7 +466,6 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	if serial != "" {
 		log.Printf("[device] projection stopped: serial=%s", serial)
 	}
-	m.resetDisplayWakeState("")
 	return errors.Join(stopErr, sleepErr)
 }
 
@@ -691,10 +668,11 @@ func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 	m.status = StateConnecting
 	m.mu.Unlock()
 	if m.scrcpy != nil {
+		m.cancelDisplay()
 		if err := m.scrcpy.Stop(); err != nil {
 			log.Printf("[device] stop capture: %v", err)
 		}
-		m.prepareDisplay(ctx, next, id)
+		// Transport changes preserve the logical session and manual sleep.
 		if err := m.startCapture(ctx, next, profile); err != nil {
 			m.clearCapture(StateError, err.Error())
 			return
@@ -708,10 +686,11 @@ func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 	m.activeQuality = profile.ID
 	m.captureGeneration++
 	m.mu.Unlock()
-	m.resetDisplayWakeState(next)
+	m.startDisplay(next, id, true)
 }
 
 func (m *Manager) clearCapture(state State, message string) {
+	m.stopDisplay()
 	if m.scrcpy != nil {
 		_ = m.scrcpy.Stop()
 	}
@@ -719,7 +698,6 @@ func (m *Manager) clearCapture(state State, message string) {
 	m.selected, m.selectedSerial, m.selectedDeviceID, m.activeQuality = "", "", "", ""
 	m.status, m.lastError = state, message
 	m.mu.Unlock()
-	m.resetDisplayWakeState("")
 }
 
 // SetReconnectTargets installs persisted TCP ADB endpoints loaded at startup.

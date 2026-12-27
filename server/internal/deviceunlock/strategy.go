@@ -3,8 +3,7 @@ package deviceunlock
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log"
+
 	"time"
 )
 
@@ -22,10 +21,6 @@ type StrategyInfo struct {
 type Strategy interface {
 	Info() StrategyInfo
 	ActivateLockscreen(context.Context, *Executor, string, androidState) (androidState, error)
-}
-
-type StrategyProvider interface {
-	DeviceUnlockStrategy(context.Context, string) (string, error)
 }
 
 type strategyRegistry struct {
@@ -85,28 +80,7 @@ func (genericStrategy) Info() StrategyInfo {
 }
 
 func (genericStrategy) ActivateLockscreen(ctx context.Context, e *Executor, serial string, state androidState) (androidState, error) {
-	if state.wake == wakeAsleep || state.wake == wakeDozing {
-		log.Printf("[deviceunlock] generic strategy: sending KEYCODE_WAKEUP")
-		if err := e.keyevent(ctx, serial, "224"); err != nil {
-			return androidState{}, fmt.Errorf("send Android KEYCODE_WAKEUP: %w", err)
-		}
-		nextState, err := e.waitFor(ctx, serial, 5*time.Second, func(s androidState) bool {
-			return s.wake == wakeAwake && s.lock == lockLocked
-		})
-		if err != nil {
-			return androidState{}, fmt.Errorf("wait for interactive Android lockscreen: %w", err)
-		}
-		state = nextState
-	}
-	if state.lock != lockLocked {
-		return androidState{}, errors.New("Android lockscreen is not confirmed")
-	}
-	// Generic strategy deliberately does not toggle POWER. Vendor-specific AOD
-	// transitions belong to a dedicated strategy such as Xiaomi MIUI.
-	if state.aod == aodVisible {
-		return androidState{}, errors.New("AOD is visible; select a vendor-specific unlock strategy")
-	}
-	return state, nil
+	return e.activate(ctx, serial, state, false)
 }
 
 type miuiStrategy struct{}
@@ -119,5 +93,47 @@ func (miuiStrategy) Info() StrategyInfo {
 }
 
 func (miuiStrategy) ActivateLockscreen(ctx context.Context, e *Executor, serial string, state androidState) (androidState, error) {
-	return e.activateMIUILockscreen(ctx, serial, state)
+	return e.activate(ctx, serial, state, true)
+}
+
+// Both strategies consume the refreshed state. Only Xiaomi devices with a
+// second, current AOD observation may receive the toggle operation.
+func (e *Executor) activate(ctx context.Context, serial string, state androidState, miui bool) (androidState, error) {
+	if state.lock == lockUnlocked || state.interactive() {
+		return state, nil
+	}
+	var err error
+	if state.wake == Asleep || state.wake == Dozing {
+		if err = e.keyevent(ctx, serial, "224"); err != nil {
+			return state, err
+		}
+		state, err = e.waitFor(ctx, serial, miui, 5*time.Second, func(s androidState) bool {
+			return s.lock == lockUnlocked || s.interactive() || miui && s.aod && (s.wake == Awake || s.wake == Dozing)
+		})
+		if err != nil {
+			return state, err
+		}
+	}
+	if state.lock == lockUnlocked || state.interactive() {
+		return state, nil
+	}
+	if miui && state.aod {
+		if err = waitContext(ctx, 250*time.Millisecond); err != nil {
+			return state, err
+		}
+		state, err = e.inspect(ctx, serial, Unknown, true)
+		if err != nil {
+			return state, err
+		}
+		if state.lock == lockUnlocked || state.interactive() {
+			return state, nil
+		}
+		if (state.wake == Awake || state.wake == Dozing) && state.aod && state.lock == lockLocked && state.secure && state.clear {
+			if err = e.keyevent(ctx, serial, "26"); err != nil {
+				return state, err
+			}
+			return e.waitFor(ctx, serial, true, 5*time.Second, func(s androidState) bool { return s.lock == lockUnlocked || s.interactive() })
+		}
+	}
+	return state, errors.New("lockscreen not interactive")
 }

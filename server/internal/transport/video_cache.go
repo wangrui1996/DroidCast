@@ -93,7 +93,23 @@ type videoSubscriber struct {
 // VideoHub is the sole owner of stream caching and video fan-out. Snapshot and
 // subscription registration share the publication lock. Each subscriber sends
 // asynchronously, so replay or a slow browser cannot stall the Android encoder.
+// HideInput drops video during sensitive input, including GOP replay.
+// Returning subscribers resynchronize on the next complete keyframe.
+func (h *VideoHub) HideInput(hide bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hidden = hide
+	if hide {
+		h.cache.clearGOP()
+		for _, s := range h.subscribers {
+			s.synced = false
+		}
+		h.signalLocked()
+	}
+}
+
 type VideoHub struct {
+	hidden      bool
 	mu          sync.Mutex
 	cache       videoCache
 	subscribers map[any]*videoSubscriber
@@ -249,6 +265,10 @@ func (h *VideoHub) Publish(ctx context.Context, p VideoPacket) error {
 	// All consumers and the cache share an immutable copy of this access unit.
 	p.Data = append([]byte(nil), p.Data...)
 	h.mu.Lock()
+	if h.hidden && !p.Config {
+		h.mu.Unlock()
+		return nil
+	}
 	wasReady := h.cache.ready()
 	changed := h.cache.add(p)
 	ready := h.cache.ready()
@@ -291,6 +311,7 @@ func (h *VideoHub) Publish(ctx context.Context, p VideoPacket) error {
 // A new Scrcpy session must never inherit video from the previous session.
 func (h *VideoHub) Reset() {
 	h.mu.Lock()
+	h.hidden = false
 	hadState := len(h.cache.sps) > 0 || len(h.cache.pps) > 0 || len(h.subscribers) > 0
 	h.cache = videoCache{}
 	h.signalLocked()

@@ -50,11 +50,12 @@ func main() {
 	}
 	runtimeSettings := settings.NewManager(store, initial)
 	var scrcpyAdapter *scrcpy.Adapter
+	var devices *device.Manager
 	t := transportmanager.New(runtimeSettings, func(ctx context.Context, ev transport.ControlEvent) error {
 		if scrcpyAdapter == nil {
 			return errors.New("Scrcpy adapter is not initialized")
 		}
-		return scrcpyAdapter.SendControl(ctx, ev)
+		return devices.ForwardControl(ctx, ev, scrcpyAdapter.SendControl)
 	})
 
 	keys, err := adbkeys.Open(cfg.DatabasePath)
@@ -75,8 +76,10 @@ func main() {
 	scrcpyAdapter.SetVideoPublisher(t.PublishVideo)
 	scrcpyAdapter.SetVideoLifecycle(t.ResetVideoCache, t.WaitVideoReady)
 	scrcpyAdapter.SetAudioPublisher(t.PublishAudio)
-	devices := device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
+	devices = device.NewManager(adbClient, scrcpyAdapter, cfg.DeviceSerial, cfg.DeviceMode, cfg.DeviceMonitorInterval)
 	devices.SetAutoUnlockProvider(accountStore)
+	devices.SetViewerCount(t.ConnectedViewers)
+	devices.SetInputPrivacy(t.HideInput)
 	devices.SetNetworkDiscovery(func() (string, int) { v := runtimeSettings.Get(); return v.NetworkScanCIDR, v.NetworkScanPort })
 	wirelessDevices, err := accountStore.ListWirelessDevices(ctx)
 	if err != nil {

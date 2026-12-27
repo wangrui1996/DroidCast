@@ -23,6 +23,7 @@ interface AndroidDevice {
 }
 
 interface DeviceSnapshot {
+  unlock?: { status: string; reason?: string };
   status: string;
   connected: boolean;
   serial?: string;
@@ -49,6 +50,17 @@ const remoteAudio = ref<HTMLAudioElement>();
 const audioPlayback = ref<AudioStatus>({ state: 'off' });
 const audioAvailable = ref(false);
 const status = ref('正在初始化');
+const unlock = ref<DeviceSnapshot['unlock']>();
+const unlocking = computed(() => ['preparing', 'unlocking', 'verifying'].includes(unlock.value?.status || ''));
+const dismissedUnlock = ref('');
+function dismissUnlock(): void { dismissedUnlock.value = unlock.value?.status || ''; }
+const unlockHint = computed(() => {
+  if (dismissedUnlock.value === unlock.value?.status) return '';
+  if (unlocking.value) return '正在自动解锁，远程输入暂时停用';
+  if (unlock.value?.status === 'suspended') return '自动解锁已暂停，请联系管理员';
+  if (unlock.value?.status === 'failed') return '未能确认安全的解锁状态，请手动处理';
+  return '';
+});
 const authResolved = ref(false);
 const authenticated = ref(false);
 const role = ref('');
@@ -157,6 +169,7 @@ async function pollDevice(serial: string): Promise<void> {
     const snapshot = await fetchDeviceSnapshot();
     if (generation !== remoteGeneration || !isRemote.value) return;
     updateAudioAvailability(snapshot.audioAvailable === true);
+    unlock.value = snapshot.deviceId === serial ? snapshot.unlock : undefined;
     if (snapshot.status === 'ready' && snapshot.scrcpyRunning && snapshot.deviceId === serial) return;
 
     const target = snapshot.devices.find(device => device.serial === serial);
@@ -388,6 +401,8 @@ async function enterDevice(serial: string): Promise<void> {
 
 async function stopRemote(): Promise<void> {
   ++remoteGeneration;
+  unlock.value = undefined;
+  dismissedUnlock.value = '';
   if (devicePollTimer !== undefined) window.clearInterval(devicePollTimer);
   devicePollTimer = undefined;
   deviceConnectPromise = undefined;
@@ -446,6 +461,11 @@ onBeforeUnmount(() => {
           @pointerup="event => pointer(event, 'up')" @pointercancel="event => pointer(event, 'cancel')" />
         <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" @send="sendText" @close="showKeyboard = false" />
       </section>
+      <div v-if="unlockHint" class="unlock-hint" role="status">
+        {{ unlockHint }}
+        <button v-if="unlocking" type="button" @click="control({ type: 'system', action: 'cancel_unlock' })">手动接管</button>
+        <button v-else type="button" @click="dismissUnlock" aria-label="关闭解锁提示">×</button>
+      </div>
       <audio ref="remoteAudio" playsinline muted />
       <RemoteHeader :status="status" :audio-status="audioStatus" :audio-label="audioLabel"
         :audio-enabled="audioEnabled" :audio-available="audioAvailable" :return-label="returnLabel"
@@ -460,3 +480,8 @@ onBeforeUnmount(() => {
     </main>
   </template>
 </template>
+
+<style scoped>
+.unlock-hint { position:absolute; top:calc(56px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%); z-index:50; padding:8px 12px; display:flex; gap:10px; align-items:center; background:#142239ed; color:white; font-size:13px; border-radius:10px; width:max-content; max-width:90%; }
+.unlock-hint button { flex:none; color:#bbe0ff; background:transparent; border:none; padding:5px; }
+</style>

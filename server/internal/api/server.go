@@ -603,6 +603,7 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 	if sess.Role != "admin" {
 		id, _ := strconv.ParseInt(sess.UserID, 10, 64)
 		if snap.DeviceID != "" && !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
+			snap.Unlock = nil
 			snap.Serial = ""
 			snap.DeviceID = ""
 			snap.Connected = false
@@ -797,7 +798,37 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	changed := func() {
+		if notifier, ok := s.deviceManager.(interface{ UnlockChanged(string) }); ok {
+			notifier.UnlockChanged(deviceID)
+		}
+	}
 	switch {
+	case parts[2] == "mode" && r.Method == http.MethodPut, parts[2] == "resume" && r.Method == http.MethodPost:
+		resume := parts[2] == "resume"
+		if resume {
+			snap := s.deviceManager.Status()
+			if snap.DeviceID == deviceID && snap.Unlock != nil && (snap.Unlock.Status == deviceunlock.Entering || snap.Unlock.Status == deviceunlock.Verifying) {
+				writeJSON(w, 409, map[string]string{"error": "设备正在解锁，请等待结果"})
+				return
+			}
+		}
+		var req struct {
+			Mode    string `json:"mode"`
+			Confirm bool   `json:"confirm"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&req) != nil || resume && !req.Confirm || !resume && req.Mode != deviceunlock.OnConnect && req.Mode != deviceunlock.Continuous {
+			writeJSON(w, 400, map[string]string{"error": "请确认恢复或指定有效的触发模式"})
+			return
+		}
+		if err := s.accounts.ChangeUnlockGuard(r.Context(), deviceID, req.Mode, resume); err != nil {
+			writeJSON(w, 409, map[string]string{"error": "请刷新设备状态并检查 PIN 配置"})
+			return
+		}
+		changed()
+		writeJSON(w, 200, map[string]bool{"success": true})
 	case parts[2] == "pin" && r.Method == http.MethodPut:
 		var req struct {
 			PIN string `json:"pin"`
@@ -812,6 +843,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "pinConfigured": true})
 
 	case parts[2] == "pin" && r.Method == http.MethodDelete:
@@ -819,6 +851,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "清除设备 PIN 失败"})
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "pinConfigured": false, "autoUnlock": false})
 
 	case parts[2] == "strategy" && r.Method == http.MethodPut:
@@ -835,6 +868,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存设备解锁策略失败"})
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "strategyId": req.StrategyID})
 
 	case parts[2] == "auto-unlock" && r.Method == http.MethodPut:
@@ -855,6 +889,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			}
 			return
 		}
+		changed()
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "autoUnlock": *req.Enabled})
 
 	default:
