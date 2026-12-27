@@ -227,10 +227,12 @@ export class WebSocketClient implements TransportClient {
 
   onAudioStatus(callback: AudioStatusListener): void { this.audioStatus = callback; }
 
-  sendControl(event: ControlEvent): void {
+  sendControl(event: ControlEvent): boolean {
     if (this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(event));
+      return true;
     }
+    return false;
   }
 
   onVideoPacket(callback: (packet: VideoPacket) => void): void {

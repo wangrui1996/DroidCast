@@ -304,7 +304,7 @@ func (a *Adapter) startWithQuality(ctx context.Context, serial string, profile v
 		"app_process", "/", "com.genymobile.scrcpy.Server", version,
 		"scid=" + scid,
 		"log_level=info", "audio=" + strconv.FormatBool(enableAudio), "video=true", "control=true",
-		"tunnel_forward=true", "send_dummy_byte=true", "stay_awake=true",
+		"tunnel_forward=true", "send_dummy_byte=true", "stay_awake=false",
 		"video_codec_options=i-frame-interval=2",
 	}
 	if enableAudio {
@@ -682,15 +682,6 @@ func (a *Adapter) SendControl(ctx context.Context, event transport.ControlEvent)
 		}
 	}
 	return nil
-}
-
-// WakeDevice sends Android KEYCODE_WAKEUP through the existing Scrcpy
-// control socket. Unlike KEYCODE_POWER, this is not a toggle operation.
-func (a *Adapter) WakeDevice(ctx context.Context) error {
-	return a.SendControl(ctx, transport.ControlEvent{
-		Type:   "system",
-		Action: "wakeup",
-	})
 }
 
 func encodeControl(event transport.ControlEvent, width, height uint16) ([][]byte, error) {

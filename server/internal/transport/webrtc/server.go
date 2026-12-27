@@ -93,7 +93,11 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	// The HTTP offer completes before control messages arrive.
+	controlBase := context.WithoutCancel(r.Context())
 	pc.OnDataChannel(func(dc *pion.DataChannel) {
+		controlCtx, stopControl := context.WithCancel(controlBase)
+		dc.OnClose(stopControl)
 		dc.OnMessage(func(msg pion.DataChannelMessage) {
 			s.mu.RLock()
 			active := s.peers[pc] != nil
@@ -115,10 +119,7 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request) {
 			}
 			var ev transport.ControlEvent
 			if json.Unmarshal(msg.Data, &ev) == nil && s.onControl != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				if err := s.onControl(ctx, ev); err != nil { /* control failures are isolated to this event */
-				}
-				cancel()
+				_ = s.onControl.Dispatch(controlCtx, ev)
 			}
 		})
 	})

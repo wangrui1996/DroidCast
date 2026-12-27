@@ -2,11 +2,12 @@ package deviceunlock
 
 import (
 	"context"
-	"errors"
 	"regexp"
 	"strings"
 	"time"
 )
+
+type ScreenDetector struct{ adb Shell }
 
 type Shell interface {
 	Shell(context.Context, string, ...string) ([]byte, error)
@@ -33,6 +34,7 @@ type androidState struct {
 	lock               lockState
 	secure, aod, clear bool
 	surface            panel
+	probeFailure       string
 }
 
 func (s androidState) interactive() bool {
@@ -75,6 +77,7 @@ func (f *flags) add(value string) {
 		*f |= 2
 	}
 }
+
 func parsePolicy(policy string) androidState {
 	var showing, secure, occluded flags
 	indent := -1
@@ -115,58 +118,22 @@ func parsePolicy(policy string) androidState {
 	}
 	return s
 }
-func (e *Executor) shell(ctx context.Context, serial string, args ...string) (string, error) {
-	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+
+func (e *ScreenDetector) shell(ctx context.Context, serial string, args ...string) (string, error) {
+	limit := 2 * time.Second
+	if len(args) == 1 && args[0] == panelProbe {
+		limit = 3 * time.Second
+	}
+	c, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	if err := c.Err(); err != nil {
 		return "", err
 	}
 	b, err := e.adb.Shell(c, serial, args...)
+	if c.Err() != nil {
+		return "", c.Err()
+	}
 	return string(b), err
-}
-func (e *Executor) inspect(ctx context.Context, serial string, power Power, miui bool) (androidState, error) {
-	if power == Unknown {
-		raw, err := e.shell(ctx, serial, "dumpsys", "power")
-		if err != nil {
-			return androidState{}, err
-		}
-		power = ParsePower(raw)
-	}
-	policy, err := e.shell(ctx, serial, "dumpsys", "window", "policy")
-	if err != nil {
-		return androidState{}, err
-	}
-	s := parsePolicy(policy)
-	s.wake = power
-	if s.lock != lockLocked {
-		return s, nil
-	}
-	matches := aodRE.FindAllStringSubmatch(policy, -1)
-	if len(matches) == 0 && miui {
-		raw, err := e.shell(ctx, serial, "dumpsys", "window")
-		if err != nil {
-			return s, err
-		}
-		matches = aodRE.FindAllStringSubmatch(raw, -1)
-	}
-	var seen flags
-	for _, m := range matches {
-		seen.add(m[1])
-	}
-	// Older MIUI builds may omit AOD entirely. Only continue on an
-	// awake, unobscured secure lock with a confirmed SystemUI surface.
-	if miui && seen == 0 && s.interactive() {
-		s.surface = e.readPanel(ctx, serial)
-		switch s.surface {
-		case ready, closed, passwordPanel, patternPanel:
-			return s, nil
-		}
-	}
-	if seen == 3 || (miui && seen == 0) {
-		return s, errors.New("AOD unknown")
-	}
-	s.aod = seen == 1
-	return s, nil
 }
 
 func waitContext(ctx context.Context, d time.Duration) error {
@@ -179,17 +146,58 @@ func waitContext(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
-func (e *Executor) waitFor(ctx context.Context, serial string, miui bool, d time.Duration, accept func(androidState) bool) (androidState, error) {
-	c, cancel := context.WithTimeout(ctx, d)
-	defer cancel()
-	for {
-		s, err := e.inspect(c, serial, Unknown, miui)
-		accepted := accept(s)
-		if err == nil && accepted && c.Err() == nil {
-			return s, nil
-		}
-		if err := waitContext(c, 250*time.Millisecond); err != nil {
-			return androidState{}, err
+
+// Fixed commands only. Keep credential data out of shell arguments and logs.
+// Filter large dumps on the device and read focus last.
+const basicProbe = `dumpsys power | grep -E 'mWakefulness|Display Power:'; dumpsys window policy`
+
+// Some builds expose mCurrentFocus only in the full window dump. A missing
+// optional field must not turn an otherwise valid shell response into exit 1.
+const panelProbe = basicProbe + `
+echo __DC_UI__
+dumpsys -t 1 activity service com.android.systemui/.SystemUIService | grep -iE 'SecurityMode|SecuritySelection|Bouncer|ShowingSoon|SimPin|LockedOut|KeyguardPINView[{]|PasswordTextViewForPIN[{]|Keyguard(Sim|Pattern|Password).*View[{]'
+echo __DC_FOCUS__
+dumpsys window windows | grep mCurrentFocus || dumpsys window | grep mCurrentFocus || :
+`
+
+func (e *ScreenDetector) sample(ctx context.Context, serial string, detail bool) androidState {
+	cmd := basicProbe
+	if detail {
+		cmd = panelProbe
+	}
+	raw, err := e.shell(ctx, serial, cmd)
+	if err == context.DeadlineExceeded || ctx.Err() == context.DeadlineExceeded {
+		return androidState{probeFailure: "probe_timeout"}
+	}
+	if err != nil || ctx.Err() != nil {
+		return androidState{probeFailure: "adb_probe_failed"}
+	}
+	policy, rest, hasUI := strings.Cut(raw, "__DC_UI__")
+	s := parsePolicy(policy)
+	s.wake = ParsePower(policy)
+	var seen flags
+	for _, m := range aodRE.FindAllStringSubmatch(policy, -1) {
+		seen.add(m[1])
+	}
+	s.aod = seen&1 != 0
+	switch {
+	case s.wake == Unknown:
+		s.probeFailure = "power_unknown"
+	case s.lock == lockUnknown:
+		s.probeFailure = "keyguard_unknown"
+	case detail && s.interactive():
+		ui, focus, ok := strings.Cut(rest, "__DC_FOCUS__")
+		switch {
+		case !hasUI || !ok:
+			s.probeFailure = "probe_incomplete"
+		case !focusRE.MatchString(focus):
+			s.probeFailure = "focus_missing"
+		default:
+			s.surface = parsePanel(focus, ui)
+			if s.surface == miuiPIN && !simClear(policy) {
+				s.surface = uncertain
+			}
 		}
 	}
+	return s
 }

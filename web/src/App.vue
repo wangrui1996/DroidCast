@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, nextTick, ref } from 'vue';
-import { useDeviceUnlock, type ScreenState, type UnlockState } from './composables/useDeviceUnlock';
+import { useDeviceUnlock, type UnlockState } from './composables/useDeviceUnlock';
 import AssistiveTouch from './components/AssistiveTouch.vue';
 import KeyboardPanel from './components/KeyboardPanel.vue';
 import RemoteHeader from './components/RemoteHeader.vue';
@@ -25,7 +25,7 @@ interface AndroidDevice {
 
 interface DeviceSnapshot {
   unlock?: UnlockState;
-  screen?: ScreenState;
+  unlockEnabled?: boolean;
   status: string;
   connected: boolean;
   serial?: string;
@@ -53,7 +53,8 @@ const audioPlayback = ref<AudioStatus>({ state: 'off' });
 const audioAvailable = ref(false);
 const status = ref('正在初始化');
 const unlock = useDeviceUnlock();
-const { busy, sensitive } = unlock;
+const { busy, sensitive, enabled: unlockEnabled } = unlock;
+const privateInput = ref(false);
 const displayStatus = computed(() => unlock.message.value || status.value);
 const authResolved = ref(false);
 const authenticated = ref(false);
@@ -87,11 +88,14 @@ let deviceConnectPromise: Promise<void> | undefined;
 let lastConnectAttempt = 0;
 let remoteGeneration = 0;
 const activePointers = new Set<number>();
+let pollSequence = 0;
 function schedulePoll(serial: string, generation: number, delay: number) {
+  const sequence = ++pollSequence;
+  window.clearTimeout(devicePollTimer);
   devicePollTimer = window.setTimeout(async () => {
     if (generation !== remoteGeneration || disposed || !isRemote.value) return;
-    await pollDevice(serial);
-    if (generation === remoteGeneration && !disposed && isRemote.value)
+    await pollDevice(serial, sequence);
+    if (sequence === pollSequence && generation === remoteGeneration && !disposed && isRemote.value)
       schedulePoll(serial, generation, unlock.delay.value);
   }, delay);
 }
@@ -159,19 +163,21 @@ async function connectDeviceOnce(serial: string): Promise<void> {
     throw new Error(result.error || 'Scrcpy 会话尚未就绪');
   }
 
+  unlock.update(result.unlockEnabled === true, result.unlock);
   status.value = result.activeQuality ? `手机已连接 · ${result.activeQuality} · 等待视频画面` : '手机已连接，等待视频画面';
 }
 
-async function pollDevice(serial: string): Promise<void> {
+async function pollDevice(serial: string, sequence: number): Promise<void> {
   if (disposed || deviceConnectPromise || !isRemote.value) return;
   const generation = remoteGeneration;
 
   try {
     const snapshot = await fetchDeviceSnapshot();
     if (generation !== remoteGeneration || !isRemote.value) return;
+    if (sequence !== pollSequence) return;
     updateAudioAvailability(snapshot.audioAvailable === true);
     if (snapshot.deviceId === serial && snapshot.scrcpyRunning) {
-      unlock.update(snapshot.screen, snapshot.unlock);
+      unlock.update(snapshot.unlockEnabled === true, snapshot.unlock);
     } else unlock.reset();
     if (snapshot.status === 'ready' && snapshot.scrcpyRunning && snapshot.deviceId === serial) return;
 
@@ -254,10 +260,22 @@ async function start(serial: string): Promise<void> {
 }
 
 function control(controlEvent: ControlEvent): void {
+  if (controlEvent.type === 'system' && controlEvent.action === 'unlock') {
+    if (!unlockEnabled.value || busy.value) return;
+    if (!client?.sendControl(controlEvent)) {
+      status.value = '控制通道尚未连接，请稍后再试';
+      return;
+    }
+    showKeyboard.value = false;
+    unlock.begin();
+    schedulePoll(selectedDeviceSerial.value, remoteGeneration, 350);
+    return;
+  }
   if (controlEvent.type === 'system' && controlEvent.action === 'keyboard') {
     if (showKeyboard.value) showKeyboard.value = false;
     else {
-      if (busy.value || sensitive.value) client?.sendControl({ type: 'system', action: 'cancel_unlock' });
+      privateInput.value = sensitive.value;
+      if (busy.value) client?.sendControl({ type: 'system', action: 'cancel_unlock' });
       showKeyboard.value = true;
       keyboardPanel.value?.focus();
     }
@@ -462,13 +480,13 @@ onBeforeUnmount(() => {
         <canvas ref="canvas" class="screen-foreground screen-input" :style="frameStyle"
           @pointerdown="event => pointer(event, 'down')" @pointermove="event => pointer(event, 'move')"
           @pointerup="event => pointer(event, 'up')" @pointercancel="event => pointer(event, 'cancel')" />
-        <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" :sensitive="sensitive" :busy="busy" @send="sendText" @close="showKeyboard = false" />
+        <KeyboardPanel ref="keyboardPanel" :visible="showKeyboard" :sensitive="privateInput || sensitive" :busy="busy" @send="sendText" @close="showKeyboard = false" />
       </section>
       <audio ref="remoteAudio" playsinline muted />
       <RemoteHeader :status="displayStatus" :audio-status="audioStatus" :audio-label="audioLabel"
         :audio-enabled="audioEnabled" :audio-available="audioAvailable" :return-label="returnLabel"
         @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />
-      <AssistiveTouch :mobile="mobile" :keyboard-open="showKeyboard" :status="displayStatus"
+      <AssistiveTouch :unlock-enabled="unlockEnabled" :unlock-busy="busy" :mobile="mobile" :keyboard-open="showKeyboard" :status="displayStatus"
         :audio-status="audioStatus" :audio-label="audioLabel" :audio-enabled="audioEnabled"
         :audio-available="audioAvailable" :return-label="returnLabel" :fullscreen-available="fullscreenAvailable"
         @control="control" @audio="toggleAudio" @back="returnToMenu" @logout="signOut" />

@@ -15,15 +15,14 @@ var (
 	focusRE     = regexp.MustCompile(`(?m)^\s*mCurrentFocus[ \t]*=[ \t]*([^\r\n]+)`)
 	systemFocus = regexp.MustCompile(`^Window\{[a-fA-F0-9]+ u0 (?:NotificationShade|StatusBar|Keyguard|com\.android\.systemui/(?:\.\w+\.)*Keyguard)\}$`)
 	modeRE      = regexp.MustCompile(`(?im)^\s*(?:mCurrentSecurityMode|mSecurityMode|currentSecurityMode|mCurrentSecuritySelection|securityMode)\s*[:=]\s*(?:SecurityMode\.)?(\w+)`)
-	bouncerRE   = regexp.MustCompile(`(?im)^\s*(?:mBouncer\.isShowing\(\)|mPrimaryBouncerIsShowing|mBouncerShowing|mIsBouncerShowing|mBouncerIsShowing|isBouncerShowing|isShowingBouncer)\s*[:=]\s*(true|false)\b`)
+	bouncerRE   = regexp.MustCompile(`(?im)^\s*(?:mBouncer\.isShowing\(\)|mPrimaryBouncerIsShowing|mBouncerShowing|mIsBouncerShowing|mBouncerIsShowing|isBouncerShowing(?:\(\))?|isShowingBouncer|bouncerShowing)\s*[:=]\s*(true|false)\b`)
 	blockedRE   = regexp.MustCompile(`(?im)^\s*(?:mIsSimPinSecure|mSimPinSecure|mIsLockedOut|mLockedOut|mIsBouncerAnimatingAway|mBouncerAnimatingAway|mShowingSoon)\s*[:=]\s*true\b`)
 )
 
-func geometry(size, input string) (int, int, bool) {
-	r := rotationRE.FindStringSubmatch(input)
-	if r == nil {
-		return 0, 0, false
-	}
+func geometry(size string) (int, int, bool) {
+	// MIUI may omit SurfaceOrientation. In that case use wm size in
+	// the device's natural orientation, including any override.
+	r := rotationRE.FindStringSubmatch(size)
 	var w, h int
 	for _, m := range sizeRE.FindAllStringSubmatch(size, -1) {
 		w, _ = strconv.Atoi(m[2])
@@ -32,28 +31,50 @@ func geometry(size, input string) (int, int, bool) {
 			break
 		}
 	}
-	if r[1] == "1" || r[1] == "3" {
+	if r != nil && (r[1] == "1" || r[1] == "3") {
 		w, h = h, w
 	}
 	return w, h, w > 0 && h > 0 && w <= 32768 && h <= 32768
 }
 
-func (e *Executor) swipe(ctx context.Context, serial string) error {
-	size, err := e.shell(ctx, serial, "wm", "size")
-	if err != nil {
-		return err
+// WakeDisplay uses the same non-toggling operation for connection and explicit unlock.
+func WakeDisplay(ctx context.Context, adb Shell, serial string) error {
+	d := ScreenDetector{adb: adb}
+	_, err := d.shell(ctx, serial, "input", "keyevent", "KEYCODE_WAKEUP")
+	return err
+}
+
+func activationReason(stage string, err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return stage + "_timeout"
 	}
-	input, err := e.shell(ctx, serial, "dumpsys", "input")
-	if err != nil {
-		return err
+	return stage + "_failed"
+}
+
+// A missing orientation is optional. Never mask a failed wm size command.
+const geometryProbe = "wm size && (dumpsys input | grep SurfaceOrientation || true)"
+
+func (e *UnlockExecutor) swipe(ctx context.Context, serial string) string {
+	// Bound the optional input dump. Retry only the read, never the gesture.
+	c, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	raw, err := e.Detector.shell(c, serial, geometryProbe)
+	cancel()
+	if err != nil && ctx.Err() == nil {
+		raw, err = e.Detector.shell(ctx, serial, "wm", "size")
 	}
-	w, h, ok := geometry(size, input)
+	if err != nil {
+		return activationReason("geometry", err)
+	}
+	w, h, ok := geometry(raw)
 	if !ok {
-		return errors.New("unknown display geometry")
+		return "geometry_unknown"
 	}
 	x := strconv.Itoa(w / 2)
-	_, err = e.shell(ctx, serial, "input", "swipe", x, strconv.Itoa(h*4/5), x, strconv.Itoa(h/4), "300")
-	return err
+	_, err = e.Detector.shell(ctx, serial, "input", "swipe", x, strconv.Itoa(h*4/5), x, strconv.Itoa(h/4), "300")
+	if err != nil {
+		return activationReason("swipe", err)
+	}
+	return ""
 }
 
 type panel uint8
@@ -62,7 +83,8 @@ const (
 	uncertain panel = iota
 	closed
 	ready
-	dismissed
+	miuiPIN
+	credentialUnknown
 	missingFields
 	passwordPanel
 	patternPanel
@@ -79,9 +101,7 @@ func parsePanel(focus, ui string) panel {
 	for _, m := range bouncerRE.FindAllStringSubmatch(ui, -1) {
 		shown.add(m[1])
 	}
-	if shown == 2 {
-		return closed
-	}
+
 	if shown == 3 {
 		return uncertain
 	}
@@ -100,89 +120,49 @@ func parsePanel(focus, ui string) panel {
 			return uncertain
 		}
 	}
-	if shown == 0 || len(modes) == 0 {
+	if shown == 2 {
+		return closed
+	}
+	if shown == 0 && len(modes) == 0 {
 		return missingFields
 	}
+	if shown == 1 && len(modes) == 0 {
+		if visibleMIUIPIN(ui) {
+			return miuiPIN
+		}
+		return credentialUnknown
+	}
+	if shown == 0 {
+		return uncertain
+	}
+
 	return ready
 }
 
-func (e *Executor) panel(ctx context.Context, t Target, miui bool) panel {
-	state, err := e.inspect(ctx, t.Serial, Unknown, miui)
-	if err != nil {
-		return uncertain
+// A visible bouncer alone may be a password, pattern or SIM prompt.
+// Match actual Android view rows, never animator references or view hashes.
+var (
+	miFullRE      = regexp.MustCompile(`(?m)^[ \t]*mBouncerFullyShown[ \t]*[:=][ \t]*(true|false)\b`)
+	miContainerRE = regexp.MustCompile(`(?m)^[ \t]*android\.widget\.FrameLayout\{[0-9a-fA-F]+ V\.E[^\r\n]* app:id/keyguard_bouncer_container\}`)
+	miPINRE       = regexp.MustCompile(`(?m)^[ \t]*com\.android\.keyguard\.KeyguardPINView\{[0-9a-fA-F]+ V\.E[^\r\n]* app:id/keyguard_pin_view\}`)
+	miEntryRE     = regexp.MustCompile(`(?m)^[ \t]*com\.android\.keyguard\.PasswordTextViewForPIN\{[0-9a-fA-F]+ VFE\S* \.F[^\r\n]* app:id/pinEntry\}`)
+	miOtherRE     = regexp.MustCompile(`(?im)^[ \t]*com\.android\.keyguard\.Keyguard(?:Sim\w*|Password|Pattern)View\{[0-9a-f]+ V`)
+	simSecureRE   = regexp.MustCompile(`(?m)^[ \t]*mSimSecure[ \t]*[:=][ \t]*(true|false)\b`)
+)
+
+func simClear(policy string) bool {
+	var sim flags
+	for _, m := range simSecureRE.FindAllStringSubmatch(policy, -1) {
+		sim.add(m[1])
 	}
-	if state.lock == lockUnlocked {
-		return dismissed
-	}
-	if !state.interactive() {
-		return uncertain
-	}
-	if state.surface != uncertain {
-		return state.surface
-	}
-	return e.readPanel(ctx, t.Serial)
+	return sim == 2
 }
 
-// Some versions put mCurrentFocus only in the full window dump.
-func (e *Executor) focus(ctx context.Context, serial string) (string, error) {
-	raw, err := e.shell(ctx, serial, "dumpsys", "window", "windows")
-	if err != nil || !focusRE.MatchString(raw) {
-		return e.shell(ctx, serial, "dumpsys", "window")
+func visibleMIUIPIN(ui string) bool {
+	var full flags
+	for _, m := range miFullRE.FindAllStringSubmatch(ui, -1) {
+		full.add(m[1])
 	}
-	return raw, nil
-}
-func (e *Executor) readPanel(ctx context.Context, serial string) panel {
-	ui, err := e.shell(ctx, serial, "dumpsys", "activity", "service", "com.android.systemui/.SystemUIService")
-	if err != nil {
-		return uncertain
-	}
-	focus, err := e.focus(ctx, serial)
-	if err != nil {
-		return uncertain
-	}
-	p := parsePanel(focus, ui)
-	if p != missingFields {
-		return p
-	}
-	raw, err := e.shell(ctx, serial, "uiautomator", "dump", "/dev/tty")
-	if err != nil {
-		return uncertain
-	}
-	p = hierarchyPanel(raw)
-	if p == closed && bouncerRE.MatchString(ui) {
-		return uncertain
-	}
-	// The dump can take a while. Require the same SystemUI window again.
-	latest, err := e.focus(ctx, serial)
-	if err != nil || parsePanel(latest, ui) != missingFields || focusRE.FindString(latest) != focusRE.FindString(focus) {
-		return uncertain
-	}
-	return p
-}
-
-func (e *Executor) prepare(ctx context.Context, t Target, miui bool) panel {
-	p := e.panel(ctx, t, miui)
-	if p == uncertain && waitContext(ctx, 300*time.Millisecond) == nil {
-		p = e.panel(ctx, t, miui)
-	}
-	if p != closed {
-		return p
-	}
-	if !t.Valid(ctx) || e.swipe(ctx, t.Serial) != nil {
-		return uncertain
-	}
-	c, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	for waitContext(c, 200*time.Millisecond) == nil {
-		p = e.panel(c, t, miui)
-		if p == ready || p == dismissed || p == passwordPanel || p == patternPanel {
-			return p
-		}
-	}
-	return uncertain
-}
-
-func (e *Executor) keyevent(ctx context.Context, serial, code string) error {
-	_, err := e.shell(ctx, serial, "input", "keyevent", code)
-	return err
+	return full == 1 && miContainerRE.MatchString(ui) && miPINRE.MatchString(ui) &&
+		miEntryRE.MatchString(ui) && !miOtherRE.MatchString(ui)
 }

@@ -33,7 +33,7 @@ export function audioCommand(enabled: boolean): string {
 export interface TransportClient {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
-  sendControl(event: ControlEvent): void;
+  sendControl(event: ControlEvent): boolean;
   /** Called directly in the user gesture; resolves after initialization, not
    * after the first audio packet. Playback progress is reported separately. */
   setAudioEnabled(enabled: boolean): Promise<void>;

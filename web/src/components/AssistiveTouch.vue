@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 const props = defineProps<{
   mobile: boolean;
+  unlockEnabled: boolean;
+  unlockBusy: boolean;
   keyboardOpen: boolean;
   status: string;
   audioStatus: string;
@@ -26,6 +28,7 @@ let drag: { id: number; sx: number; sy: number; x: number; y: number; moved: boo
 let suppressClick = false;
 
 const actions = computed(() => [
+  ...(props.unlockEnabled ? [{ n: props.unlockBusy ? '解锁中' : '解锁', v: 'unlock', icon: '🔓' }] : []),
   { n: '返回', v: 'back', icon: '‹' }, { n: '主页', v: 'home', icon: '⌂' },
   { n: '多任务', v: 'recent', icon: '▢' }, { n: '音量+', v: 'volume_up', icon: '＋' },
   { n: '音量−', v: 'volume_down', icon: '−' }, { n: '电源', v: 'power', icon: '⏻' },
@@ -72,7 +75,10 @@ const menuStyle = computed(() => {
 });
 
 function closeMenu() { open.value = false; }
-function action(name: string) { closeMenu(); emit('control', { type: 'system', action: name }); }
+function action(name: string) {
+  if (name !== 'unlock') closeMenu();
+  emit('control', { type: 'system', action: name });
+}
 function down(e: PointerEvent) {
   if (!e.isPrimary || e.button !== 0) return;
   suppressClick = false;
@@ -117,7 +123,7 @@ onBeforeUnmount(() => observer?.disconnect());
   <aside ref="root" class="remote-controls" :class="{ 'controls-hidden': mobile && keyboardOpen }"
     aria-label="设备控制" @keydown.esc="closeMenu">
     <div class="desktop-controls">
-      <button v-for="a in actions" :key="a.v" class="control-button" type="button" :title="a.n" @click="action(a.v)">
+      <button v-for="a in actions" :key="a.v" class="control-button" type="button" :title="a.n" :disabled="a.v === 'unlock' && unlockBusy" @click="action(a.v)">
         <span class="control-icon" aria-hidden="true">{{ a.icon }}</span><span>{{ a.n }}</span>
       </button>
     </div>
@@ -130,7 +136,7 @@ onBeforeUnmount(() => observer?.disconnect());
       <section v-if="open" class="mobile-control-menu" :style="menuStyle" aria-label="设备操作">
         <div class="mobile-status" role="status">{{ status }}<span v-if="audioStatus">{{ audioStatus }}</span></div>
         <div class="mobile-action-grid">
-          <button v-for="a in actions" :key="a.v" type="button" @click="action(a.v)">
+          <button v-for="a in actions" :key="a.v" type="button" :disabled="a.v === 'unlock' && unlockBusy" @click="action(a.v)">
             <span aria-hidden="true">{{ a.icon }}</span>{{ a.n }}
           </button>
           <button type="button" class="audio-trigger" :aria-pressed="audioEnabled" :disabled="!audioAvailable"

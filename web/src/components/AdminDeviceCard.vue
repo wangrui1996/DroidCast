@@ -57,7 +57,7 @@ const emit = defineEmits<{ security: [device: AdminDevice]; select: [serial: str
               </span>
             </div>
             <div class="connection-row">
-              <span class="connection-name">自动解锁</span>
+              <span class="connection-name">一键解锁</span>
               <span class="security-value" :class="security?.autoUnlock ? 'security-enabled' : 'security-disabled'">
                 {{ security?.autoUnlock ? '已启用' : '已关闭' }}
               </span>
@@ -70,7 +70,7 @@ const emit = defineEmits<{ security: [device: AdminDevice]; select: [serial: str
             </div>
           </template>
           <div v-else class="connection-row">
-            <span class="connection-name">锁屏 PIN / 自动解锁</span>
+            <span class="connection-name">锁屏 PIN / 一键解锁</span>
             <span class="connection-value tone-muted">设备身份尚未验证</span>
           </div>
         </div>

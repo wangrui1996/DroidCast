@@ -167,6 +167,10 @@ export class WebRTCClient implements TransportClient {
   }
 
   onAudioStatus(callback: AudioStatusListener): void { this.audioStatus = callback; }
-  sendControl(event: ControlEvent): void { if (this.dc?.readyState === 'open') this.dc.send(JSON.stringify(event)); }
+  sendControl(event: ControlEvent): boolean {
+    if (this.dc?.readyState !== 'open') return false;
+    this.dc.send(JSON.stringify(event));
+    return true;
+  }
   onVideoPacket(_callback: (packet: VideoPacket) => void): void { /* native video element */ }
 }

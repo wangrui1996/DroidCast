@@ -441,7 +441,7 @@ func (s *Store) DevicesForUser(ctx context.Context, userID int64) ([]string, err
 }
 func (s *Store) HasDevice(ctx context.Context, userID int64, deviceID string) bool {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM user_devices WHERE user_id=? AND device_id=?`, userID, deviceID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM user_devices d JOIN users u ON u.id=d.user_id WHERE d.user_id=? AND d.device_id=? AND u.active=1`, userID, deviceID).Scan(&n)
 	return err == nil
 }
 func (s *Store) SetDefaultDevice(ctx context.Context, userID int64, deviceID string) error {
@@ -547,7 +547,6 @@ func (s *Store) SetUserActive(ctx context.Context, userID int64, active bool) er
 // DeviceSecurityStatus contains only non-secret device security metadata.
 // The PIN itself is never included in API-facing structures.
 type DeviceSecurityStatus struct {
-	Mode          string `json:"mode"`
 	Block         string `json:"block,omitempty"`
 	LastResult    string `json:"lastResult,omitempty"`
 	AttemptedAt   string `json:"attemptedAt,omitempty"`
@@ -566,13 +565,13 @@ func (s *Store) GetDeviceSecurityStatus(ctx context.Context, deviceID string) (D
 	var updatedAt string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT device_id, pin<>'', auto_unlock, unlock_strategy, updated_at,
- COALESCE(mode,'connect'),COALESCE(block,''),COALESCE(last_result,''),COALESCE(attempted_at,'')
+ COALESCE(block,''),COALESCE(last_result,''),COALESCE(attempted_at,'')
  FROM device_security LEFT JOIN unlock_guard USING(device_id) WHERE device_id=?`,
 		strings.TrimSpace(deviceID),
-	).Scan(&result.DeviceID, &result.PINConfigured, &autoUnlock, &result.StrategyID, &updatedAt, &result.Mode, &result.Block, &result.LastResult, &result.AttemptedAt)
+	).Scan(&result.DeviceID, &result.PINConfigured, &autoUnlock, &result.StrategyID, &updatedAt, &result.Block, &result.LastResult, &result.AttemptedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return DeviceSecurityStatus{DeviceID: strings.TrimSpace(deviceID), StrategyID: "auto", Mode: "connect"}, nil
+			return DeviceSecurityStatus{DeviceID: strings.TrimSpace(deviceID), StrategyID: "auto"}, nil
 		}
 		return DeviceSecurityStatus{}, err
 	}

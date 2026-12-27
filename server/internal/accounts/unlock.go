@@ -10,15 +10,14 @@ import (
 
 const unlockSchema = `CREATE TABLE IF NOT EXISTS unlock_guard (
  device_id TEXT PRIMARY KEY REFERENCES device_security(device_id) ON DELETE CASCADE,
- mode TEXT NOT NULL DEFAULT 'connect' CHECK(mode IN ('connect','continuous')),
  boot TEXT NOT NULL DEFAULT '', block TEXT NOT NULL DEFAULT '',
  attempted_at TEXT NOT NULL DEFAULT '', last_result TEXT NOT NULL DEFAULT '')`
 
 func (s *Store) UnlockPolicy(ctx context.Context, id string) (p deviceunlock.Policy, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT auto_unlock,unlock_strategy, updated_at,
- COALESCE(mode,'connect'),COALESCE(boot,''),COALESCE(block,'')
+ COALESCE(boot,''),COALESCE(block,'')
  FROM device_security LEFT JOIN unlock_guard USING(device_id) WHERE device_id=?`, id).
-		Scan(&p.Enabled, &p.Strategy, &p.Version, &p.Mode, &p.Boot, &p.Block)
+		Scan(&p.Enabled, &p.Strategy, &p.Version, &p.Boot, &p.Block)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -91,9 +90,8 @@ func (s *Store) CompleteUnlock(ctx context.Context, id, version, boot string) er
 
 func stamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
-// ChangeUnlockGuard invalidates in-flight policy snapshots. A mode change
-// never clears an outstanding claim. Recovery is an explicit admin action.
-func (s *Store) ChangeUnlockGuard(ctx context.Context, id, mode string, resume bool) error {
+// ResumeUnlock clears a durable block without sending any input.
+func (s *Store) ResumeUnlock(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -102,11 +100,7 @@ func (s *Store) ChangeUnlockGuard(ctx context.Context, id, mode string, resume b
 	if err = one(tx.ExecContext(ctx, `UPDATE device_security SET updated_at=? WHERE device_id=? AND pin<>''`, stamp(), id)); err != nil {
 		return err
 	}
-	if resume {
-		err = one(tx.ExecContext(ctx, `UPDATE unlock_guard SET block='' WHERE device_id=? AND block<>''`, id))
-	} else {
-		err = one(tx.ExecContext(ctx, `INSERT INTO unlock_guard(device_id,mode) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET mode=excluded.mode`, id, mode))
-	}
+	err = one(tx.ExecContext(ctx, `UPDATE unlock_guard SET block='' WHERE device_id=? AND block<>''`, id))
 	if err != nil {
 		return err
 	}

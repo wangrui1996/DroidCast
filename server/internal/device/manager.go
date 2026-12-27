@@ -26,7 +26,7 @@ type Manager struct {
 	discovery       discoveryState
 	adb             adb.Client
 	scrcpy          Scrcpy
-	unlocker        *deviceunlock.Executor
+	unlocker        *deviceunlock.UnlockExecutor
 	preferredSerial string
 	mode            string
 	monitorInterval time.Duration
@@ -127,7 +127,6 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	go m.monitor(monitorCtx)
-	go m.monitorDisplay(monitorCtx)
 	if m.discovery.config != nil && m.mode != "usb" {
 		go m.runDiscovery(monitorCtx)
 	}
@@ -246,11 +245,10 @@ func (m *Manager) Status() Snapshot {
 			}
 		}
 	}
-	unlock, screen := m.displayStatus(m.selectedDeviceID)
+	unlock := m.displayStatus(m.selectedDeviceID)
 	result := Snapshot{
 		CaptureGeneration: m.captureGeneration,
 		Unlock:            unlock,
-		Screen:            screen,
 		Status:            m.status,
 		Connected:         m.selected != "",
 		Serial:            m.selectedSerial,
@@ -313,7 +311,7 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 		// Reconfiguration is allowed only when the API has established that
 		// this browser is the sole viewer of the current transport session.
 		m.mu.Unlock()
-		m.cancelDisplay()
+		m.stopDisplay()
 		if err := m.scrcpy.Stop(); err != nil {
 			return fmt.Errorf("stop previous Scrcpy stream before quality change: %w", err)
 		}
@@ -399,7 +397,7 @@ func (m *Manager) ConnectWithQualityMode(ctx context.Context, deviceID, qualityI
 	m.activeQuality = profile.ID
 	m.captureGeneration++
 	m.mu.Unlock()
-	m.startDisplay(actualSerial, deviceID, false)
+	m.startDisplay(actualSerial, deviceID)
 
 	log.Printf("[device] device is ready: device_id=%s serial=%s", deviceID, actualSerial)
 	return nil
@@ -669,11 +667,11 @@ func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 	m.status = StateConnecting
 	m.mu.Unlock()
 	if m.scrcpy != nil {
-		m.cancelDisplay()
+		m.stopDisplay()
 		if err := m.scrcpy.Stop(); err != nil {
 			log.Printf("[device] stop capture: %v", err)
 		}
-		// Transport changes preserve the logical session and manual sleep.
+		// A transport change cancels any outstanding unlock request.
 		if err := m.startCapture(ctx, next, profile); err != nil {
 			m.clearCapture(StateError, err.Error())
 			return
@@ -687,7 +685,7 @@ func (m *Manager) reconcileSelectedConnection(ctx context.Context) {
 	m.activeQuality = profile.ID
 	m.captureGeneration++
 	m.mu.Unlock()
-	m.startDisplay(next, id, true)
+	m.startDisplay(next, id)
 }
 
 func (m *Manager) clearCapture(state State, message string) {

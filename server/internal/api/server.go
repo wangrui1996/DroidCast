@@ -439,13 +439,14 @@ func connectableDevice(devices []adb.Device, id string) bool {
 
 func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := s.sessions.Get(auth.TokenFromRequest(r))
+		token := auth.TokenFromRequest(r)
+		sess, ok := s.sessions.Get(token)
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
+		snap := s.deviceManager.Status()
 		if sess.Role != "admin" {
-			snap := s.deviceManager.Status()
 			id, _ := strconv.ParseInt(sess.UserID, 10, 64)
 			if snap.DeviceID == "" || !connectableDevice(snap.Devices, snap.DeviceID) || !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "device access denied"})
@@ -465,7 +466,25 @@ func (s *Server) requireDeviceAccess(next http.Handler) http.Handler {
 				}
 			}
 		}
-		next.ServeHTTP(w, r)
+		// Do not trust a device ID from the browser. Re-check grants when the
+		// control message arrives, including after a long-lived WebRTC offer.
+		deviceID, generation := snap.DeviceID, snap.CaptureGeneration
+		ctx := device.WithUnlockAccess(r.Context(), func(c context.Context, id string) bool {
+			current, valid := s.sessions.Get(token)
+			if !valid || id == "" || id != deviceID {
+				return false
+			}
+			active := s.deviceManager.Status()
+			if active.DeviceID != id || active.CaptureGeneration != generation || active.Status != device.StateReady || !active.ScrcpyRunning {
+				return false
+			}
+			if current.Role == "admin" {
+				return true
+			}
+			user, err := strconv.ParseInt(current.UserID, 10, 64)
+			return err == nil && s.accounts.HasDevice(c, user, id)
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 func (s *Server) handleUserDevices(w http.ResponseWriter, r *http.Request) {
@@ -593,6 +612,14 @@ func (s *Server) handleUserDeviceQuality(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func (s *Server) unlockEnabled(ctx context.Context, snap device.Snapshot) bool {
+	if snap.DeviceID == "" || !snap.ScrcpyRunning || snap.Status != device.StateReady {
+		return false
+	}
+	policy, err := s.accounts.UnlockPolicy(ctx, snap.DeviceID)
+	return err == nil && policy.Enabled
+}
+
 func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -604,7 +631,7 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(sess.UserID, 10, 64)
 		if snap.DeviceID != "" && !s.accounts.HasDevice(r.Context(), id, snap.DeviceID) {
 			snap.Unlock = nil
-			snap.Screen = nil
+			snap.UnlockEnabled = false
 			snap.Serial = ""
 			snap.DeviceID = ""
 			snap.Connected = false
@@ -619,6 +646,7 @@ func (s *Server) handleDeviceStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	snap.UnlockEnabled = s.unlockEnabled(r.Context(), snap)
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -729,7 +757,7 @@ func (s *Server) handleDeviceConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.projectionDeadline = time.Now().Add(projectionJoinTimeout)
 	snap := s.deviceManager.Status()
-	writeJSON(w, 200, map[string]any{"status": snap.Status, "connected": snap.Connected, "serial": snap.Serial, "deviceId": snap.DeviceID, "scrcpyRunning": snap.ScrcpyRunning, "audioAvailable": snap.AudioAvailable, "devices": snap.Devices, "activeQuality": qualityID})
+	writeJSON(w, 200, map[string]any{"unlockEnabled": s.unlockEnabled(r.Context(), snap), "status": snap.Status, "connected": snap.Connected, "serial": snap.Serial, "deviceId": snap.DeviceID, "scrcpyRunning": snap.ScrcpyRunning, "audioAvailable": snap.AudioAvailable, "devices": snap.Devices, "activeQuality": qualityID})
 }
 
 func (s *Server) handleDeviceDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -805,26 +833,22 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	switch {
-	case parts[2] == "mode" && r.Method == http.MethodPut, parts[2] == "resume" && r.Method == http.MethodPost:
-		resume := parts[2] == "resume"
-		if resume {
-			snap := s.deviceManager.Status()
-			if snap.DeviceID == deviceID && snap.Unlock != nil && (snap.Unlock.Status == deviceunlock.Entering || snap.Unlock.Status == deviceunlock.Verifying) {
-				writeJSON(w, 409, map[string]string{"error": "设备正在解锁，请等待结果"})
-				return
-			}
+	case parts[2] == "resume" && r.Method == http.MethodPost:
+		snap := s.deviceManager.Status()
+		if snap.DeviceID == deviceID && snap.Unlock != nil && (snap.Unlock.Status == deviceunlock.Preparing || snap.Unlock.Status == deviceunlock.Entering || snap.Unlock.Status == deviceunlock.Verifying) {
+			writeJSON(w, 409, map[string]string{"error": "设备正在解锁，请等待结果"})
+			return
 		}
 		var req struct {
-			Mode    string `json:"mode"`
-			Confirm bool   `json:"confirm"`
+			Confirm bool `json:"confirm"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&req) != nil || resume && !req.Confirm || !resume && req.Mode != deviceunlock.OnConnect && req.Mode != deviceunlock.Continuous {
-			writeJSON(w, 400, map[string]string{"error": "请确认恢复或指定有效的触发模式"})
+		if decoder.Decode(&req) != nil || !req.Confirm {
+			writeJSON(w, 400, map[string]string{"error": "请先确认恢复一键解锁"})
 			return
 		}
-		if err := s.accounts.ChangeUnlockGuard(r.Context(), deviceID, req.Mode, resume); err != nil {
+		if err := s.accounts.ResumeUnlock(r.Context(), deviceID); err != nil {
 			writeJSON(w, 409, map[string]string{"error": "请刷新设备状态并检查 PIN 配置"})
 			return
 		}
@@ -886,7 +910,7 @@ func (s *Server) handleAdminDeviceSecurity(w http.ResponseWriter, r *http.Reques
 			if errors.Is(err, sql.ErrNoRows) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请先设置设备 PIN"})
 			} else {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新自动解锁配置失败"})
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新一键解锁配置失败"})
 			}
 			return
 		}

@@ -126,11 +126,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if active() && s.onControl != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			if err := s.onControl(ctx, event); err != nil {
+			if err := s.onControl.Dispatch(r.Context(), event); err != nil {
 				log.Printf("[websocket] control event failed: %v", err)
 			}
-			cancel()
 		}
 	}
 }

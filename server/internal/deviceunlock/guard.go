@@ -3,15 +3,13 @@ package deviceunlock
 import "context"
 
 const (
-	OnConnect  = "connect"
-	Continuous = "continuous"
-	Disabled   = "disabled"
-	Unlocked   = "unlocked"
-	Suspended  = "suspended"
-	Preparing  = "preparing"
-	Failed     = "failed"
-	Verifying  = "verifying"
-	Entering   = "unlocking"
+	Disabled  = "disabled"
+	Unlocked  = "unlocked"
+	Suspended = "suspended"
+	Preparing = "preparing"
+	Failed    = "failed"
+	Verifying = "verifying"
+	Entering  = "unlocking"
 )
 
 type Result struct {
@@ -20,8 +18,8 @@ type Result struct {
 }
 
 type Policy struct {
-	Enabled                              bool
-	Mode, Strategy, Version, Boot, Block string
+	Enabled                        bool
+	Strategy, Version, Boot, Block string
 }
 
 // The durable claim precedes the first key. After dispatch only verified success or
@@ -37,14 +35,16 @@ type Store interface {
 type Target struct {
 	ID, Serial, Boot string
 	// Valid must check the live capture, viewers and physical identity.
-	Valid  func(context.Context) bool
-	Begin  func() bool
-	Notify func(Result)
+	Valid   func(context.Context) bool
+	Notify  func(Result)
+	SendKey func(context.Context, int) error
 }
 
-type Executor struct {
-	adb   Shell
-	Store Store
+type UnlockExecutor struct {
+	Detector ScreenDetector
+	Store    Store
 }
 
-func New(adb Shell, store Store) *Executor { return &Executor{adb, store} }
+func New(adb Shell, store Store) *UnlockExecutor {
+	return &UnlockExecutor{Detector: ScreenDetector{adb: adb}, Store: store}
+}

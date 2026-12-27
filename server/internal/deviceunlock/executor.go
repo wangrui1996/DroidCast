@@ -2,18 +2,17 @@ package deviceunlock
 
 import (
 	"context"
-	"strconv"
 	"time"
 )
 
-func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) Result {
+func (e *UnlockExecutor) Check(ctx context.Context, t Target, p Policy, screen Screen, power Power) Result {
 	if !p.Enabled {
 		return Result{Status: Disabled}
 	}
 	if p.Block != "" {
 		return Result{Suspended, p.Block}
 	}
-	if t.Boot == "" || t.Valid == nil || t.ID == "" || t.Serial == "" {
+	if t.Boot == "" || t.Valid == nil || t.SendKey == nil || t.ID == "" || t.Serial == "" {
 		return Result{Failed, "identity_unknown"}
 	}
 	if p.Boot != t.Boot {
@@ -24,70 +23,29 @@ func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) R
 			return Result{Suspended, "boot_changed"}
 		}
 	}
-	strategy, ok := strategies.Get(p.Strategy)
+	strategy, ok := strategyFor(p.Strategy)
 	if !ok {
 		return Result{Failed, "unknown_strategy"}
 	}
-	miui := p.Strategy == StrategyXiaomiMIUI
-	s, err := e.inspect(ctx, t.Serial, power, miui)
-	// During wake a single snapshot may still describe the previous frame.
-	// Retry observations only, before acquiring control or sending any keys.
-	if err != nil || s.lock == lockUnknown || s.lock == lockUnlocked || !s.clear || !s.secure {
+	if power == Awake && screen.Lock == "unlocked" {
+		return Result{Status: Unlocked}
+	}
+	if !t.Valid(ctx) {
+		return Result{Failed, "session_changed"}
+	}
+	t.notify(Preparing)
+	if power == Asleep || power == Dozing {
+		if err := WakeDisplay(ctx, e.Detector.adb, t.Serial); err != nil {
+			return Result{Failed, activationReason("wake", err)}
+		}
 		if waitContext(ctx, 250*time.Millisecond) != nil {
 			return Result{Failed, "timeout"}
 		}
-		s, err = e.inspect(ctx, t.Serial, Unknown, miui)
 	}
-	if err != nil || s.lock == lockUnknown {
-		return Result{Failed, "state_unknown"}
+	if r := e.prepare(ctx, t, strategy); r.Status != "" {
+		return r
 	}
-	if s.lock == lockUnlocked {
-		return Result{Status: Unlocked}
-	}
-	if !s.secure || !s.clear {
-		return Result{Failed, "unsafe_window"}
-	}
-	if !t.Valid(ctx) {
-		return Result{Failed, "session_changed"}
-	}
-	if t.Begin != nil && !t.Begin() {
-		return Result{}
-	}
-	if t.Notify != nil {
-		t.Notify(Result{Status: Preparing})
-	}
-	s, err = strategy.ActivateLockscreen(ctx, e, t.Serial, s)
-	if err != nil {
-		return Result{Failed, "activation_failed"}
-	}
-	if s.lock == lockUnlocked {
-		return Result{Status: Unlocked}
-	}
-	if !s.interactive() {
-		return Result{Failed, "unsafe_window"}
-	}
-	switch e.prepare(ctx, t, miui) {
-	case dismissed:
-		return Result{Status: Unlocked}
-	case ready:
-	case passwordPanel, patternPanel:
-		return Result{Failed, "unsupported_panel"}
-	default:
-		return Result{Failed, "panel_unconfirmed"}
-	}
-	// prepare already observed the current panel. Refresh after identity
-	// validation, before the durable reservation. Leave time for verification.
-	if !t.Valid(ctx) {
-		return Result{Failed, "session_changed"}
-	}
-	switch e.panel(ctx, t, miui) {
-	case dismissed:
-		return Result{Status: Unlocked}
-	case ready:
-	default:
-		return Result{Failed, "panel_changed"}
-	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 9*time.Second {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 3*time.Second {
 		return Result{Failed, "timeout"}
 	}
 	pin, err := e.Store.ClaimPIN(ctx, t.ID, p.Version, t.Boot)
@@ -97,9 +55,7 @@ func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) R
 	if !ValidPIN(pin) {
 		return Result{Suspended, "result_unknown"}
 	}
-	result := e.enter(ctx, t, pin, miui, func() bool { return e.current(ctx, t, p) }, func(code int) error {
-		return e.keyevent(ctx, t.Serial, strconv.Itoa(code))
-	})
+	result := e.enter(ctx, t, p, pin, strategy)
 	// enter returns Failed only before dispatch. Once a write is attempted
 	// even a transport error is ambiguous and must keep the durable block.
 	if result.Status == Failed {
@@ -115,10 +71,113 @@ func (e *Executor) Check(ctx context.Context, t Target, p Policy, power Power) R
 	return result
 }
 
-func (e *Executor) current(ctx context.Context, t Target, p Policy) bool {
+func (e *UnlockExecutor) current(ctx context.Context, t Target, p Policy) bool {
 	if ctx.Err() != nil || !t.Valid(ctx) {
 		return false
 	}
 	now, err := e.Store.UnlockPolicy(ctx, t.ID)
 	return err == nil && now.Enabled && now.Version == p.Version && now.Boot == t.Boot && now.Block == "result_unknown"
+}
+
+const JobTimeout = 12 * time.Second
+
+func (t Target) notify(status string) {
+	if t.Notify != nil {
+		t.Notify(Result{Status: status})
+	}
+}
+
+// Only a confirmed, focused PIN surface may proceed to the durable claim.
+func (e *UnlockExecutor) prepare(ctx context.Context, t Target, strategy UnlockStrategy) Result {
+	c, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	swiped := false
+	reason := "probe_timeout"
+	for i := 0; i < 6 && c.Err() == nil; i++ {
+		s := e.Detector.sample(c, t.Serial, true)
+		// A final sample cut short by the preparation deadline must not
+		// overwrite a more specific failure from a completed observation.
+		if c.Err() != nil {
+			break
+		}
+		switch {
+		case s.probeFailure != "":
+			reason = s.probeFailure
+		case s.wake == Awake && s.lock == lockUnlocked:
+			return Result{Status: Unlocked}
+		case !s.interactive():
+			reason = "unsafe_window"
+		case strategy.acceptsPIN(s):
+			return Result{}
+		case s.surface == credentialUnknown:
+			reason = "credential_type_unknown"
+		case s.surface == passwordPanel || s.surface == patternPanel:
+			return Result{Failed, "unsupported_panel"}
+		case !swiped && strategy.canSwipe(s):
+			if !t.Valid(c) {
+				return Result{Failed, "session_changed"}
+			}
+			if failure := e.swipe(c, t.Serial); failure != "" {
+				return Result{Failed, failure}
+			}
+			swiped = true
+			reason = "panel_unconfirmed"
+		default:
+			reason = "panel_unconfirmed"
+		}
+		if i < 5 && waitContext(c, 200*time.Millisecond) != nil {
+			break
+		}
+	}
+	return Result{Failed, reason}
+}
+
+func (e *UnlockExecutor) enter(ctx context.Context, t Target, p Policy, pin string, strategy UnlockStrategy) Result {
+	if !e.current(ctx, t, p) {
+		return Result{Failed, "session_changed"}
+	}
+	// Re-sample after claim and identity check. No PIN is put on an adb command line.
+	panel := e.Detector.sample(ctx, t.Serial, true)
+	if panel.probeFailure != "" {
+		return Result{Failed, panel.probeFailure}
+	}
+	if !strategy.acceptsPIN(panel) || ctx.Err() != nil {
+		return Result{Failed, "panel_changed"}
+	}
+	pending := Result{Suspended, "result_unknown"}
+	t.notify(Entering)
+	for _, digit := range pin {
+		if ctx.Err() != nil || t.SendKey(ctx, 7+int(digit-'0')) != nil {
+			return pending
+		}
+	}
+	t.notify(Verifying)
+	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if waitContext(c, 300*time.Millisecond) != nil || !e.current(c, t, p) {
+		return pending
+	}
+	s := e.Detector.sample(c, t.Serial, true)
+	if c.Err() != nil || (strategy.acceptsPIN(s) && t.SendKey(c, 66) != nil) {
+		return pending
+	}
+	stable := 0
+	for c.Err() == nil {
+		if s.wake == Awake && s.lock == lockUnlocked {
+			stable++
+		} else {
+			stable = 0
+		}
+		if stable == 2 {
+			if e.current(ctx, t, p) {
+				return Result{Status: Unlocked}
+			}
+			return pending
+		}
+		if waitContext(c, 200*time.Millisecond) != nil {
+			break
+		}
+		s = e.Detector.sample(c, t.Serial, false)
+	}
+	return pending
 }
